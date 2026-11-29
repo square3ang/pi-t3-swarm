@@ -9,7 +9,7 @@ import { createT3SwarmExtension } from "./index.js";
 import { createT3Bridge, invokeT3Mcp } from "./t3-bridge.js";
 import { buildSwarmApiPayload } from "../scripts/panel.mjs";
 
-function createMockPiHarness({ threadId = "thr_coord", invoke }) {
+function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false }) {
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
@@ -55,7 +55,7 @@ function createMockPiHarness({ threadId = "thr_coord", invoke }) {
     openPreviewPort: async (port) => invoke("preview_open", { port }),
   };
 
-  const ext = createT3SwarmExtension({ t3Bridge, autoPanel: false });
+  const ext = createT3SwarmExtension({ t3Bridge, autoPanel });
   ext(pi);
 
   return {
@@ -357,5 +357,75 @@ test("t3-bridge invokes T3 Code Streamable HTTP MCP (JSON + SSE + session re-ini
     assert.equal(initCount, 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("parallel swarm calls open only one panel server and workers do not re-open it", async () => {
+  const prevRoot = process.env.T3_SWARM_ROOT;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-t3-swarm-panel-dedup-"));
+  process.env.T3_SWARM_ROOT = root;
+
+  let seq = 1;
+  const previewCalls = [];
+  const invoke = async (name, args) => {
+    if (name === "preview_open") {
+      previewCalls.push(args.port);
+      return { ok: true };
+    }
+    if (name === "delegate_task") {
+      const id = seq++;
+      return { taskId: `tsk_${id}`, childThreadId: `thr_w${id}`, link: `[w${id}](t3://thread/thr_w${id})` };
+    }
+    return { ok: true };
+  };
+
+  try {
+    const coord = createMockPiHarness({ threadId: "thr_coord_dedup", invoke, autoPanel: true });
+
+    // Parallel title + plan + 2 adds in the same turn must spawn ONLY 1 panel and call preview_open ONCE.
+    const [rTitle, rPlan, rAdd1, rAdd2] = await Promise.all([
+      coord.callTool("swarm", { action: "title", title: "Parallel Panel Test", goal: "Dedup panel" }),
+      coord.callTool("swarm", { action: "plan", tasks: ["Unit A", "Unit B"] }),
+      coord.callTool("swarm", { action: "add", name: "w-a", brief: "Do A", allow_helpers: true }),
+      coord.callTool("swarm", { action: "add", name: "w-b", brief: "Do B" }),
+    ]);
+
+    assert.equal(rTitle.details.ok, true);
+    assert.equal(rPlan.details.ok, true);
+    assert.equal(rAdd1.details.ok, true);
+    assert.equal(rAdd2.details.ok, true);
+
+    const swarmId = rTitle.details.swarm_id;
+    const ports = [rTitle, rPlan, rAdd1, rAdd2].map((r) => r.details.panel?.port).filter(Boolean);
+    assert.ok(ports.length >= 1);
+    assert.equal(new Set(ports).size, 1, "all parallel calls must share the single panel port");
+    assert.equal(previewCalls.length, 1, `expected 1 preview_open call, got ${previewCalls.length}`);
+
+    const pidBefore = fs.readFileSync(path.join(root, swarmId, "panel.pid"), "utf8").trim();
+
+    // A worker spawning a helper must NOT open a panel or call preview_open.
+    const workerA = createMockPiHarness({ threadId: rAdd1.details.spawned[0].threadId, invoke, autoPanel: true });
+    const helperRes = (await workerA.callTool("swarm", { action: "add", name: "w-a-helper", brief: "Subtask" })).details;
+    assert.equal(helperRes.ok, true);
+    assert.equal(helperRes.panel, undefined);
+    assert.equal(previewCalls.length, 1);
+
+    // Explicit swarm{action:"panel"} reuses the SAME server PID/port and re-opens Preview.
+    const reopened = (await coord.callTool("swarm", { action: "panel" })).details;
+    assert.equal(reopened.ok, true);
+    assert.equal(reopened.panel.port, ports[0]);
+    assert.equal(reopened.panel.reused, true);
+    assert.equal(reopened.panel.previewOpened, true);
+    assert.equal(previewCalls.length, 2);
+    assert.equal(fs.readFileSync(path.join(root, swarmId, "panel.pid"), "utf8").trim(), pidBefore);
+
+    // Complete stops the panel cleanly.
+    const done = (await coord.callTool("swarm", { action: "complete", summary: "done" })).details;
+    assert.equal(done.ok, true);
+    assert.equal(done.cleanup.panelStopped, true);
+  } finally {
+    if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = prevRoot;
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

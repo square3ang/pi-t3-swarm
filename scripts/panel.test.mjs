@@ -20,10 +20,10 @@ function makeRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "t3-swarm-panel-test-"));
 }
 
-function startPanelProcess(root, swarmId) {
+function startPanelProcess(root, swarmId, { extraArgs = [], extraEnv = {} } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [PANEL, "serve", swarmId, "--port", "0", "--json"], {
-      env: { ...process.env, T3_SWARM_ROOT: root },
+    const child = spawn(process.execPath, [PANEL, "serve", swarmId, "--port", "0", "--json", ...extraArgs], {
+      env: { ...process.env, T3_SWARM_ROOT: root, ...extraEnv },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -159,6 +159,56 @@ test("panel render outputs T3 html_render-compliant HTML and escapes XSS", () =>
     assert.match(html, /var\(--card\)/);
     assert.doesNotMatch(html, /100vh|height:\s*100%/i);
   } finally {
+    if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = prevRoot;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent panel serve --reuse spawns only one server and watchdog exits orphans", async () => {
+  const prevRoot = process.env.T3_SWARM_ROOT;
+  const root = makeRoot();
+  process.env.T3_SWARM_ROOT = root;
+  const children = [];
+  try {
+    createSwarm({ id: "race-1", title: "Race Test", goal: "Single panel" });
+    const started = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        startPanelProcess(root, "race-1", {
+          extraArgs: ["--reuse"],
+          extraEnv: { T3_SWARM_PANEL_WATCHDOG_MS: "80" },
+        }),
+      ),
+    );
+    for (const s of started) children.push(s.child);
+
+    const ports = new Set(started.map((s) => s.info.port));
+    const pids = new Set(started.map((s) => s.info.pid));
+    assert.equal(ports.size, 1, `expected 1 shared port, got ${[...ports].join(",")}`);
+    assert.equal(pids.size, 1, `expected 1 shared pid, got ${[...pids].join(",")}`);
+    assert.equal(started.filter((s) => s.info.reused === false).length, 1);
+    assert.equal(started.filter((s) => s.info.reused === true).length, 3);
+
+    // The 3 reusing helper processes exit cleanly on their own.
+    await Promise.all(
+      started
+        .filter((s) => s.info.reused)
+        .map((s) =>
+          s.child.exitCode !== null ? Promise.resolve() : new Promise((res) => s.child.once("exit", res)),
+        ),
+    );
+
+    const owner = started.find((s) => !s.info.reused);
+    assert.equal(owner.child.exitCode, null);
+
+    // Deleting state.json triggers the watchdog to self-exit the panel process.
+    const ownerExit = new Promise((res) => owner.child.once("exit", res));
+    fs.rmSync(path.join(root, "race-1", "state.json"), { force: true });
+    await ownerExit;
+  } finally {
+    for (const c of children) {
+      if (c && c.exitCode === null) c.kill("SIGKILL");
+    }
     if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
     else process.env.T3_SWARM_ROOT = prevRoot;
     fs.rmSync(root, { recursive: true, force: true });

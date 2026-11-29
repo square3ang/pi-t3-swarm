@@ -73,18 +73,22 @@ function summarizeToolActivity(toolName, input) {
   return name.slice(0, 80);
 }
 
-async function ensureLivePanel(swarmId, t3Bridge, { openPreview = true } = {}) {
+async function ensureLivePanel(swarmId, t3Bridge, { openPreview = true, forcePreview = false } = {}) {
   const dir = swarmDirOf(swarmId);
   const portPath = path.join(dir, "panel.port");
   let port = 0;
+  let reused = false;
 
-  // Reuse already-running panel if healthy.
+  // Reuse already-running panel if healthy and owned by this swarm.
   if (fs.existsSync(portPath)) {
     const existing = Number(fs.readFileSync(portPath, "utf8").trim());
     if (Number.isInteger(existing) && existing > 0) {
       try {
         const res = await fetch(`http://127.0.0.1:${existing}/health`, { signal: AbortSignal.timeout(800) });
-        if (res.ok) port = existing;
+        if (res.ok && res.headers.get("x-swarm-id") === swarmId) {
+          port = existing;
+          reused = true;
+        }
       } catch {
         // Stale port file; spawn fresh panel below.
       }
@@ -93,24 +97,31 @@ async function ensureLivePanel(swarmId, t3Bridge, { openPreview = true } = {}) {
 
   if (!port) {
     const started = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [PANEL_SCRIPT, "serve", swarmId, "--port", "0", "--json"], {
+      const child = spawn(process.execPath, [PANEL_SCRIPT, "serve", swarmId, "--port", "0", "--reuse", "--json"], {
         env: process.env,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "";
       let err = "";
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         try {
           child.kill("SIGTERM");
         } catch {}
         reject(new Error(`panel startup timed out: ${err}`));
-      }, 4000);
+      }, 6000);
       child.stdout.on("data", (chunk) => {
+        if (settled) return;
         out += chunk.toString("utf8");
         const nl = out.indexOf("\n");
         if (nl !== -1) {
+          settled = true;
           clearTimeout(timer);
+          child.stdout.destroy();
+          child.stderr.destroy();
           child.unref();
           try {
             resolve(JSON.parse(out.slice(0, nl)));
@@ -123,21 +134,26 @@ async function ensureLivePanel(swarmId, t3Bridge, { openPreview = true } = {}) {
         err += chunk.toString("utf8");
       });
       child.on("error", (e) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         reject(e);
       });
       child.on("exit", (code) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         if (!out.includes("\n")) reject(new Error(`panel exited (${code}): ${err}`));
       });
     });
     port = Number(started.port) || 0;
+    reused = Boolean(started.reused);
   }
 
   const url = port ? `http://127.0.0.1:${port}/` : "";
   let previewOpened = false;
   let previewError = "";
-  if (openPreview && port && t3Bridge.isAvailable()) {
+  if (openPreview && port && t3Bridge.isAvailable() && (!reused || forcePreview)) {
     try {
       await t3Bridge.openPreviewPort(port);
       previewOpened = true;
@@ -145,7 +161,7 @@ async function ensureLivePanel(swarmId, t3Bridge, { openPreview = true } = {}) {
       previewError = err instanceof Error ? err.message : String(err);
     }
   }
-  return { port, url, previewOpened, ...(previewError ? { previewError } : {}) };
+  return { port, url, reused, previewOpened, ...(previewError ? { previewError } : {}) };
 }
 
 export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel = true, autoSpawnVerifier = true } = {}) {
@@ -153,6 +169,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
     let coordinatorModeRequested = false;
     let activeSwarmId = "";
     let panelOpenedForSwarm = new Set();
+    const panelOpeningBySwarm = new Map();
     let disablePanel = !autoPanel;
     let enableAutoVerifier = autoSpawnVerifier;
     const postTimestamps = new Map();
@@ -295,15 +312,32 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
       return { threadId: tid, swarmId: state.swarmId, state, member: state.roster.coordinator };
     }
 
-    async function maybeOpenPanel(swarmId) {
-      if (disablePanel || panelOpenedForSwarm.has(swarmId)) return null;
-      try {
-        const res = await ensureLivePanel(swarmId, t3Bridge, { openPreview: true });
-        panelOpenedForSwarm.add(swarmId);
-        return res;
-      } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
+    async function maybeOpenPanel(swarmId, { forcePreview = false } = {}) {
+      if (disablePanel) return null;
+      if (!forcePreview && panelOpenedForSwarm.has(swarmId)) return null;
+
+      // Deduplicate concurrent tool calls in the same turn so only one panel server starts.
+      const inflight = panelOpeningBySwarm.get(swarmId);
+      if (inflight) {
+        const res = await inflight;
+        if (!forcePreview || res?.previewOpened) return res;
       }
+
+      const run = (async () => {
+        try {
+          const res = await ensureLivePanel(swarmId, t3Bridge, { openPreview: true, forcePreview });
+          if (res.port) panelOpenedForSwarm.add(swarmId);
+          return res;
+        } catch (err) {
+          return { error: err instanceof Error ? err.message : String(err) };
+        } finally {
+          if (panelOpeningBySwarm.get(swarmId) === run) {
+            panelOpeningBySwarm.delete(swarmId);
+          }
+        }
+      })();
+      panelOpeningBySwarm.set(swarmId, run);
+      return run;
     }
 
     function syncStatusBar(ctx) {
@@ -473,7 +507,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
             if (!state) return toolJson({ ok: false, error: "No active swarm to display." }, { isError: true });
             disablePanel = false;
             panelOpenedForSwarm.delete(swarmId);
-            const panelInfo = await maybeOpenPanel(swarmId);
+            const panelInfo = await maybeOpenPanel(swarmId, { forcePreview: true });
             return toolJson({ ok: true, swarm_id: swarmId, panel: panelInfo });
           }
 
@@ -548,7 +582,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
               }
             }
 
-            const panelInfo = await maybeOpenPanel(swarmId);
+            const panelInfo = caller.role === "coordinator" ? await maybeOpenPanel(swarmId) : null;
 
             // Build target provider/model object only when explicitly requested.
             const target = {};
@@ -687,6 +721,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
               ? cleanupSwarm(swarmId)
               : { removed: false, panelStopped: stopPanelProcess(swarmDirOf(swarmId)) };
             panelOpenedForSwarm.delete(swarmId);
+            panelOpeningBySwarm.delete(swarmId);
             activeSwarmId = "";
             coordinatorModeRequested = false;
             syncStatusBar(ctx);
@@ -888,7 +923,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
           }
           disablePanel = false;
           panelOpenedForSwarm.delete(swarmId);
-          const info = await maybeOpenPanel(swarmId);
+          const info = await maybeOpenPanel(swarmId, { forcePreview: true });
           ctx?.ui?.notify?.(info?.url ? `Swarm panel: ${info.url}` : "Could not open swarm panel.", "info");
           return;
         }

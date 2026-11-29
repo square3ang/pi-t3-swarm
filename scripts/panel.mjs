@@ -561,7 +561,7 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-export function createPanelServer(swarmId, { stallMinutes = 10 } = {}) {
+export function createPanelServer(swarmId, { stallMinutes = 10, onActivity } = {}) {
   readSwarmSnapshot(swarmId, { stallMinutes });
   const preloadJs = buildPreloadJs(swarmId);
 
@@ -569,10 +569,16 @@ export function createPanelServer(swarmId, { stallMinutes = 10 } = {}) {
     const url = new URL(req.url || "/", "http://127.0.0.1");
 
     if (req.method === "GET" && url.pathname === "/health") {
-      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-      res.end("ok\n");
+      res.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Swarm-Id": swarmId,
+      });
+      res.end(`ok ${swarmId}\n`);
       return;
     }
+
+    onActivity?.();
 
     if (req.method === "GET" && url.pathname === "/preload.js") {
       res.writeHead(200, {
@@ -664,7 +670,7 @@ function parseFlags(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "-h" || a === "--help" || a === "--json") {
+    if (a === "-h" || a === "--help" || a === "--json" || a === "--reuse") {
       flags[a === "-h" ? "--help" : a] = true;
     } else if (a.startsWith("--")) {
       const eq = a.indexOf("=");
@@ -680,7 +686,78 @@ function parseFlags(argv) {
   return { positional, flags };
 }
 
-function cmdServe(swarmId, flags) {
+function writeFileAtomic(filePath, text) {
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, text, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+async function acquirePanelLock(dir, timeoutMs = 6000) {
+  fs.mkdirSync(dir, { recursive: true });
+  const lockDir = path.join(dir, ".panel.lock");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      fs.mkdirSync(lockDir);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        fs.rmSync(lockDir, { recursive: true, force: true });
+      };
+    } catch (err) {
+      if (err && err.code === "EEXIST") {
+        try {
+          const st = fs.statSync(lockDir);
+          if (Date.now() - st.mtimeMs > 10_000) {
+            fs.rmSync(lockDir, { recursive: true, force: true });
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`timed out waiting for panel lock at ${lockDir}`);
+}
+
+async function probeHealthyPanel(dir, swarmId) {
+  const portPath = path.join(dir, "panel.port");
+  const pidPath = path.join(dir, "panel.pid");
+  if (!fs.existsSync(portPath)) return null;
+  const port = Number(fs.readFileSync(portPath, "utf8").trim());
+  if (!Number.isInteger(port) || port <= 0) return null;
+  const pid = fs.existsSync(pidPath) ? Number(fs.readFileSync(pidPath, "utf8").trim()) : 0;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(800) });
+    if (res.ok && res.headers.get("x-swarm-id") === swarmId) {
+      return { port, pid: Number.isInteger(pid) && pid > 0 ? pid : 0 };
+    }
+  } catch {
+    // Stale panel.port; caller will start a fresh server.
+  }
+  return null;
+}
+
+async function waitForProcessExit(pid, timeoutMs = 500) {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err && err.code === "ESRCH") return;
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+async function cmdServe(swarmId, flags) {
   const dir = swarmDirOf(swarmId);
   const port = flags["--port"] !== undefined ? Number(flags["--port"]) : 0;
   const stallMinutes = flags["--minutes"] !== undefined ? Number(flags["--minutes"]) : 10;
@@ -688,34 +765,116 @@ function cmdServe(swarmId, flags) {
     throw new Error(`invalid --port "${flags["--port"]}"`);
   }
 
-  stopPanelProcess(dir);
+  // Detached panel must not crash on EPIPE after parent closes startup pipe.
+  process.stdout.on("error", () => {});
+  process.stderr.on("error", () => {});
 
-  const server = createPanelServer(swarmId, { stallMinutes });
   const pidPath = path.join(dir, "panel.pid");
   const portPath = path.join(dir, "panel.port");
+  const statePath = path.join(dir, "state.json");
 
-  const shutdown = () => {
-    fs.rmSync(pidPath, { force: true });
-    fs.rmSync(portPath, { force: true });
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1000).unref();
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  const releaseLock = await acquirePanelLock(dir);
+  try {
+    if (flags["--reuse"]) {
+      const existing = await probeHealthyPanel(dir, swarmId);
+      if (existing) {
+        releaseLock();
+        const url = `http://127.0.0.1:${existing.port}/`;
+        if (flags["--json"]) {
+          process.stdout.write(
+            `${JSON.stringify({ swarmId, port: existing.port, url, pid: existing.pid, reused: true })}\n`,
+          );
+        } else {
+          process.stdout.write(`PORT=${existing.port}\nURL=${url}\nPID=${existing.pid}\nREUSED=true\n`);
+        }
+        return;
+      }
+    }
 
-  server.listen(port, "127.0.0.1", () => {
+    const oldPid = fs.existsSync(pidPath) ? Number(fs.readFileSync(pidPath, "utf8").trim()) : 0;
+    stopPanelProcess(dir);
+    if (oldPid) await waitForProcessExit(oldPid, 500);
+
+    let lastRequestAt = Date.now();
+    const server = createPanelServer(swarmId, {
+      stallMinutes,
+      onActivity: () => {
+        lastRequestAt = Date.now();
+      },
+    });
+
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
+    });
+
     const addr = server.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
-    fs.writeFileSync(pidPath, `${process.pid}\n`, "utf8");
-    fs.writeFileSync(portPath, `${boundPort}\n`, "utf8");
+    writeFileAtomic(pidPath, `${process.pid}\n`);
+    writeFileAtomic(portPath, `${boundPort}\n`);
+    releaseLock();
+
+    let shuttingDown = false;
+    let watchdog = null;
+    const shutdown = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      if (watchdog) clearInterval(watchdog);
+      // Only remove pid/port files if we are still the active panel for this swarm.
+      try {
+        if (fs.existsSync(pidPath) && fs.readFileSync(pidPath, "utf8").trim() === String(process.pid)) {
+          fs.rmSync(pidPath, { force: true });
+          fs.rmSync(portPath, { force: true });
+        }
+      } catch {}
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 1000).unref();
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+
+    // Self-exit if swarm is cleaned up, superseded by another panel, completed, or abandoned.
+    const watchdogMs = Math.max(50, Number(process.env.T3_SWARM_PANEL_WATCHDOG_MS) || 10_000);
+    const idleTimeoutMs = Math.max(1000, Number(process.env.T3_SWARM_PANEL_IDLE_MS) || 30 * 60_000);
+    watchdog = setInterval(() => {
+      try {
+        if (!fs.existsSync(statePath) || !fs.existsSync(pidPath)) {
+          shutdown();
+          return;
+        }
+        if (fs.readFileSync(pidPath, "utf8").trim() !== String(process.pid)) {
+          shutdown();
+          return;
+        }
+        const st = fs.statSync(statePath);
+        const now = Date.now();
+        if (now - Math.max(lastRequestAt, st.mtimeMs) > idleTimeoutMs) {
+          shutdown();
+          return;
+        }
+        const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        if (state?.status === "completed" && now - lastRequestAt > 60_000) {
+          shutdown();
+        }
+      } catch {
+        shutdown();
+      }
+    }, watchdogMs);
+    watchdog.unref();
+
+    const url = `http://127.0.0.1:${boundPort}/`;
     if (flags["--json"]) {
-      process.stdout.write(
-        `${JSON.stringify({ swarmId, port: boundPort, url: `http://127.0.0.1:${boundPort}/`, pid: process.pid })}\n`,
-      );
+      process.stdout.write(`${JSON.stringify({ swarmId, port: boundPort, url, pid: process.pid, reused: false })}\n`);
     } else {
-      process.stdout.write(`PORT=${boundPort}\nURL=http://127.0.0.1:${boundPort}/\nPID=${process.pid}\n`);
+      process.stdout.write(`PORT=${boundPort}\nURL=${url}\nPID=${process.pid}\n`);
     }
-  });
+  } catch (err) {
+    releaseLock();
+    throw err;
+  }
 }
 
 function cmdStop(swarmId, flags) {
@@ -742,31 +901,29 @@ function cmdRender(swarmId, flags) {
   }
 }
 
-function main(argv = process.argv.slice(2)) {
+async function main(argv = process.argv.slice(2)) {
   const { positional, flags } = parseFlags(argv);
   const [cmd, swarmId] = positional;
   if (!cmd || flags["--help"]) {
     process.stdout.write(`t3-swarm panel CLI (authentic swarm_board UI + inline html_render snapshot)
 
 Usage:
-  panel.mjs serve <swarmId> [--port 0] [--minutes 10] [--json]
+  panel.mjs serve <swarmId> [--port 0] [--minutes 10] [--reuse] [--json]
   panel.mjs stop <swarmId> [--json]
   panel.mjs render <swarmId> [--out /tmp/swarm-panel.html] [--tail 14] [--minutes 10]
 `);
     return;
   }
   if (!swarmId) throw new Error("swarmId is required");
-  if (cmd === "serve") cmdServe(swarmId, flags);
+  if (cmd === "serve") await cmdServe(swarmId, flags);
   else if (cmd === "stop") cmdStop(swarmId, flags);
   else if (cmd === "render") cmdRender(swarmId, flags);
   else throw new Error(`unknown command "${cmd}"`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  try {
-    main();
-  } catch (err) {
+  main().catch((err) => {
     process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
-  }
+  });
 }
