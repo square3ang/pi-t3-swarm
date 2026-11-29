@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { createT3SwarmExtension } from "./index.js";
+import { createT3Bridge, invokeT3Mcp } from "./t3-bridge.js";
 import { buildSwarmApiPayload } from "../scripts/panel.mjs";
 
 function createMockPiHarness({ threadId = "thr_coord", invoke }) {
@@ -239,5 +241,101 @@ test("Pi extension full AGY/opencode-swarm lifecycle: plan, sharded add, auto-wa
     if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
     else process.env.T3_SWARM_ROOT = prevRoot;
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("t3-bridge invokes T3 Code Streamable HTTP MCP (JSON + SSE + session re-init)", async () => {
+  let initCount = 0;
+  let activeSession = "";
+  let failNextOnce = false;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      assert.equal(req.headers.authorization, "Bearer test-token");
+      assert.equal(req.headers["mcp-protocol-version"], "2025-06-18");
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+      if (body.method === "initialize") {
+        initCount += 1;
+        activeSession = `sess-${initCount}`;
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "mcp-session-id": activeSession,
+        });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18" } }));
+        return;
+      }
+      if (body.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === "tools/call") {
+        if (failNextOnce) {
+          failNextOnce = false;
+          res.writeHead(404, { "content-type": "text/plain" });
+          res.end("session expired");
+          return;
+        }
+        assert.equal(req.headers["mcp-session-id"], activeSession);
+        if (body.params.name === "orchestrator_capabilities") {
+          // Return SSE payload to verify text/event-stream parsing
+          res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": activeSession });
+          const payload = {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ providers: [{ providerInstanceId: "pi" }] }) }],
+              structuredContent: { providers: [{ providerInstanceId: "pi" }] },
+            },
+          };
+          res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json", "mcp-session-id": activeSession });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ taskId: "tsk_http", childThreadId: "thr_http" }) }],
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const env = {
+    T3_MCP_URL: `http://127.0.0.1:${port}/mcp`,
+    T3_MCP_BEARER_TOKEN: "test-token",
+    T3CODE_THREAD_ID: "thr_main",
+  };
+
+  try {
+    const bridge = createT3Bridge({ env });
+    assert.equal(bridge.isAvailable(), true);
+
+    const caps = await bridge.getCapabilities();
+    assert.equal(caps.providers[0].providerInstanceId, "pi");
+    assert.equal(initCount, 1);
+
+    // Simulate expired session -> must re-initialize and succeed
+    failNextOnce = true;
+    const delegated = await bridge.delegateTask({ task: "hello", isolation: "shared" });
+    assert.equal(delegated.taskId, "tsk_http");
+    assert.equal(delegated.childThreadId, "thr_http");
+    assert.equal(initCount, 2);
+
+    // Direct invokeT3Mcp works too
+    const raw = await invokeT3Mcp("orchestrator_capabilities", {}, { env });
+    assert.equal(raw.providers[0].providerInstanceId, "pi");
+    assert.equal(initCount, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

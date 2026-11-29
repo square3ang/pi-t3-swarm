@@ -1,4 +1,6 @@
-// T3 Code ACP MCP bridge using the documented `T3_ACP_MCP_NODE` / `acp-mcp-call` interface.
+// T3 Code MCP bridge supporting both:
+// 1. Streamable HTTP MCP (`T3_MCP_URL` + `T3_MCP_BEARER_TOKEN`, used by Pi inside T3 Code)
+// 2. ACP CLI fallback (`T3_ACP_MCP_NODE` / `acp-mcp-call`)
 // Lets the Pi extension invoke T3 Code native orchestration tools programmatically
 // (orchestrator_capabilities, delegate_task, t3_thread_send, task_cancel, t3_thread_read, preview_open).
 
@@ -8,27 +10,31 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 60_000;
+const MCP_PROTOCOL_VERSION = "2025-06-18";
 
-function extractMcpPayload(stdout) {
-  const trimmed = String(stdout || "").trim();
-  if (!trimmed) return {};
-  let parsed;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return { text: trimmed };
+function extractMcpPayload(raw) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { text: trimmed };
+    }
   }
-  if (parsed?.isError) {
+  if (!parsed || typeof parsed !== "object") return {};
+  if (parsed.isError) {
     const msg =
-      parsed?.structuredContent?.error ||
-      parsed?.content?.find((c) => c?.type === "text")?.text ||
-      trimmed;
+      parsed.structuredContent?.error ||
+      parsed.content?.find((c) => c?.type === "text")?.text ||
+      JSON.stringify(parsed);
     throw new Error(String(msg));
   }
-  if (parsed?.structuredContent && typeof parsed.structuredContent === "object") {
+  if (parsed.structuredContent && typeof parsed.structuredContent === "object") {
     return parsed.structuredContent;
   }
-  const textPart = Array.isArray(parsed?.content)
+  const textPart = Array.isArray(parsed.content)
     ? parsed.content.find((c) => c?.type === "text" && typeof c.text === "string")?.text
     : null;
   if (textPart) {
@@ -41,11 +47,132 @@ function extractMcpPayload(stdout) {
   return parsed;
 }
 
+function parseSseOrJson(body, contentType) {
+  if (String(contentType || "").includes("text/event-stream")) {
+    for (const rawLine of String(body || "").split(/\r?\n/)) {
+      const trimmed = rawLine.startsWith("data:") ? rawLine.slice(5).trim() : "";
+      if (!trimmed) continue;
+      const parsed = JSON.parse(trimmed);
+      if (parsed.id !== undefined || parsed.result !== undefined || parsed.error !== undefined) {
+        return parsed;
+      }
+    }
+    throw new Error("MCP SSE response had no JSON-RPC payload.");
+  }
+  return JSON.parse(body);
+}
+
+const httpClients = new Map();
+
+function getHttpMcpClient(endpoint, token) {
+  const key = `${endpoint}\0${token}`;
+  let client = httpClients.get(key);
+  if (client) return client;
+
+  let nextId = 1;
+  let sessionId;
+  let connectPromise = null;
+
+  const authHeader = token.startsWith("Bearer ") ? token : `Bearer ${token}`;
+
+  const buildHeaders = () => {
+    const headers = {
+      accept: "application/json, text/event-stream",
+      authorization: authHeader,
+      "content-type": "application/json",
+      "mcp-protocol-version": MCP_PROTOCOL_VERSION,
+    };
+    if (sessionId !== undefined) headers["mcp-session-id"] = sessionId;
+    return headers;
+  };
+
+  const rpc = async (method, params, timeoutMs) => {
+    const id = nextId++;
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: buildHeaders(),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const nextSession = response.headers.get("mcp-session-id");
+    if (nextSession) sessionId = nextSession;
+    const body = await response.text();
+    if (!response.ok) {
+      const err = new Error(`MCP ${method} failed (${response.status}): ${body.slice(0, 400)}`);
+      err.status = response.status;
+      throw err;
+    }
+    if (!body) return undefined;
+    const parsed = parseSseOrJson(body, response.headers.get("content-type"));
+    if (parsed.error) {
+      throw new Error(parsed.error.message || `MCP ${method} returned an error`);
+    }
+    return parsed.result;
+  };
+
+  const notify = async (method, params, timeoutMs) => {
+    await fetch(endpoint, {
+      method: "POST",
+      headers: buildHeaders(),
+      body: JSON.stringify({ jsonrpc: "2.0", method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  const ensureConnected = async (timeoutMs) => {
+    if (sessionId !== undefined) return;
+    if (!connectPromise) {
+      connectPromise = (async () => {
+        await rpc(
+          "initialize",
+          {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: "pi-t3-swarm", version: "2.0.1" },
+          },
+          timeoutMs,
+        );
+        await notify("notifications/initialized", {}, timeoutMs).catch(() => undefined);
+      })().finally(() => {
+        connectPromise = null;
+      });
+    }
+    await connectPromise;
+  };
+
+  client = {
+    async callTool(name, args, timeoutMs) {
+      await ensureConnected(timeoutMs);
+      try {
+        return await rpc("tools/call", { name, arguments: args ?? {} }, timeoutMs);
+      } catch (err) {
+        if ((err?.status === 400 || err?.status === 404) && sessionId !== undefined) {
+          sessionId = undefined;
+          await ensureConnected(timeoutMs);
+          return rpc("tools/call", { name, arguments: args ?? {} }, timeoutMs);
+        }
+        throw err;
+      }
+    },
+  };
+
+  httpClients.set(key, client);
+  return client;
+}
+
 export async function invokeT3Mcp(toolName, args = {}, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const mcpUrl = env.T3_MCP_URL;
+  const mcpToken = env.T3_MCP_BEARER_TOKEN;
+  if (mcpUrl && mcpToken) {
+    const client = getHttpMcpClient(mcpUrl, mcpToken);
+    const result = await client.callTool(toolName, args ?? {}, timeoutMs);
+    return extractMcpPayload(result);
+  }
+
   const nodeBin = env.T3_ACP_MCP_NODE;
   if (!nodeBin) {
     throw new Error(
-      `T3_ACP_MCP_NODE is not set; T3 Code orchestration tool "${toolName}" requires running inside T3 Code.`,
+      `Neither T3_MCP_URL/T3_MCP_BEARER_TOKEN nor T3_ACP_MCP_NODE is set; T3 Code orchestration tool "${toolName}" requires running inside T3 Code.`,
     );
   }
   const entrypoint = env.T3_ACP_MCP_ENTRYPOINT;
@@ -72,7 +199,7 @@ export function createT3Bridge({ invoke = invokeT3Mcp, env = process.env } = {})
     },
 
     isAvailable() {
-      return Boolean(env.T3_ACP_MCP_NODE) || invoke !== invokeT3Mcp;
+      return Boolean((env.T3_MCP_URL && env.T3_MCP_BEARER_TOKEN) || env.T3_ACP_MCP_NODE) || invoke !== invokeT3Mcp;
     },
 
     async getCapabilities({ refresh = false } = {}) {
