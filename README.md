@@ -1,56 +1,56 @@
 # pi-t3-swarm
 
-An AGY-style multi-agent swarm skill for [Pi](https://github.com/badlogic/pi-mono) running inside [T3 Code](https://github.com/pingdotgg/t3code), powered by T3 Code's native orchestration tools (`orchestrator_capabilities`, `delegate_task`, `t3_thread_send`, `task_cancel`, `preview_open`, and `html_render`).
+An AGY / [opencode-swarm](https://github.com/aankekek/opencode-swarm)-style multi-agent **Pi Extension** running on [T3 Code](https://github.com/pingdotgg/t3code)'s native orchestration engine (`orchestrator_capabilities`, `delegate_task`, `t3_thread_send`, `task_cancel`, and `preview_open`).
 
-## What It Includes
+## Architecture (1:1 with `opencode-swarm`, zero npm dependencies)
 
-- **Shared public message board** (`scripts/board.mjs`): zero-dependency, directory-locked JSONL board stored outside git (`/tmp/t3-swarm/<swarmId>/`) so worktrees stay clean.
-- **Persistent workers (`working` ↔ `waiting`)**: workers keep their conversation history across turns inside their `childThreadId` and wake on `@mention` via `t3_thread_send` (while independent reviews/re-checks always spawn a fresh `delegate_task`).
-- **Worktree isolation & cross-provider routing**: concurrent writers run in `isolation: "worktree"`; scouts/reviewers run in `isolation: "shared"`; optional per-worker provider/model selection from `orchestrator_capabilities`.
-- **Worker-spawned helpers & ownership**: workers granted `--allow-helpers` can spawn and cancel bounded depth-1 helpers for their own slice.
-- **Stall detection**: `board.mjs stalled` flags idle `working` members and full-swarm `waiting` deadlocks (optionally paired with `schedule_task`).
-- **Live Swarm Panel + inline snapshot** (`scripts/panel.mjs` + `assets/swarm_board/`):
-  - Loopback (`127.0.0.1`) server serving the authentic `swarm_board` UI (ported from [opencode-swarm](https://github.com/aankekek/opencode-swarm) / Antigravity's `swarm_board` sidecar): **Overview** (Goal, work groups, task cards, Progress Reel screenshots), **Board** (search, filters, `#<seq>` citations, `@mention` highlights), **Members**, **Graph** (**Hive** thread-cell view, **@mention** graph, **Replay** scrubber, **Export GIF**), and **Raw** (`members.json`, `board.jsonl`, `view.json`).
-  - Static T3 theme-compliant HTML renderer (`panel.mjs render`) for inline `html_render` thread snapshots.
+- **Native Pi Extension (`extension/index.js`)**: registers 4 first-class Pi tools (`swarm`, `post_message`, `read_board`, `swarm_wait`), the `/swarm` slash command, and lifecycle hooks (`tool_call`, `message_end`, `agent_start`, `agent_end`, `before_agent_start`).
+- **Automatic `@mention` / `@all` / `@#channel` wakeups (`extension/wake.js`)**: calling `post_message` automatically wakes waiting peers via T3 Code's `t3_thread_send` (`acp-mcp-call`) with channel-isolated unread feeds — no manual CLI wakeups needed. Independent `verifier` reviews always require a fresh `swarm{action:"add", role:"verifier"}` per T3 Code's review-separation rule.
+- **Live activity, cursors, channels & plan (`extension/store.js`, `extension/policy.js`)**:
+  - Directory-locked atomic store outside git (`/tmp/t3-swarm/<swarmId>/`) with O(1) `T3CODE_THREAD_ID` → member resolution so coordinator and every delegated Pi worker automatically know their own identity.
+  - Real `last_read_seq` / `unread` tracking, private/topic channels (`@#channel`), `owned_globs` conflict checks, depth-1 helper ownership enforcement, live tool-call `steps`/`activity`, and error/quota `systemAttention`.
+- **Authentic `swarm_board` Preview Panel (`scripts/panel.mjs` + `assets/swarm_board/`)**:
+  - Auto-opens in T3 Code's Preview side pane (`preview_open`) when a swarm starts (`panel: false` to disable): **Overview** (Goal, work groups, task cards, Progress Reel screenshots), **Board** (search, filters, channels, `#<seq>` citations), **Members** (live status, steps, activity, unread), **Graph** (**Hive**, **Mentions**, **Replay**, **Export GIF**), and **Raw**.
+  - Also includes `scripts/panel.mjs render` for static T3 theme-compliant `html_render` snapshots.
 
 ## Install
 
-Clone directly into your Pi skills directory:
+### Option 1 — Pi package install (Recommended)
+
+```sh
+pi install git:github.com/square3ang/pi-t3-swarm
+```
+
+### Option 2 — Local clone into Pi skills + extensions
 
 ```sh
 git clone https://github.com/square3ang/pi-t3-swarm.git ~/.pi/agent/skills/t3-swarm
+ln -s ~/.pi/agent/skills/t3-swarm ~/.pi/agent/extensions/t3-swarm
 ```
 
-Start a new Pi thread inside T3 Code and invoke:
+Then in any Pi thread inside T3 Code:
 
 ```text
-$t3-swarm <your goal>
+/swarm <your goal>
 ```
 
-Pass `no panel` in your prompt to skip opening the live Preview side pane.
+## Requirements & Tests
 
-## Requirements
-
-- Node.js 20+ (zero npm dependencies)
-- Pi running inside T3 Code with T3 orchestration MCP tools enabled
-
-## Tests
+- Node.js 20+ (zero external npm dependencies)
+- Pi running inside T3 Code (exposing `T3_ACP_MCP_NODE` and `T3CODE_THREAD_ID`)
 
 ```sh
 npm test
-# or
-node --test scripts/*.test.mjs
 ```
 
-## Known T3 Code Limits vs Native AGY Swarm
+## Known T3 Code Limits vs Native AGY / OpenCode Swarm
 
-- **No push-on-write daemon**: writing to `board.jsonl` does not auto-wake threads; posters call `t3_thread_send` for `WAKE` targets printed by `board.mjs post`.
-- **No thread `fork`**: approximate by spawning a new `delegate_task` referencing `board.mjs read <swarmId>`.
-- **No in-place `model` hot-swap**: mark the old worker `stopped`/`killed` and spawn a replacement on the new model.
+- **No thread `fork`**: spawn a fresh worker referencing `#seq` / `read_board`.
+- **No in-place `model` hot-swap**: `swarm{action:"kill"}` the old worker and `swarm{action:"add", model:"..."}` a replacement.
 
 ## Credits
 
-Live panel frontend `assets/swarm_board/` and mention/channel helpers adapted from [opencode-swarm](https://github.com/aankekek/opencode-swarm) / Antigravity's `swarm_board` sidecar.
+Swarm orchestration architecture (`tools`/`wake`/`policy`/`prompts`/`channels`) and `assets/swarm_board/` frontend adapted from [opencode-swarm](https://github.com/aankekek/opencode-swarm) / Antigravity's `swarm_board` sidecar.
 
 ## License
 

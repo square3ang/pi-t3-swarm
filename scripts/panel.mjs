@@ -9,8 +9,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { readSwarmSnapshot, stopPanelProcess, swarmDirOf } from "./board.mjs";
-import { mentionsOf } from "./channels.mjs";
+import { readSwarmSnapshot, stopPanelProcess, swarmDirOf } from "../extension/store.js";
+import { ALL, MAIN, channelOf, effectiveChannels, mentionsOf } from "./channels.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = path.resolve(__dirname, "..", "assets", "swarm_board");
@@ -69,7 +69,7 @@ function renderMentionsHtml(text) {
 export function renderStaticPanelHtml(snapshot, { tail = 14 } = {}) {
   const { state, entries, stalled } = snapshot;
   const nowMs = Date.now();
-  const members = Object.values(state.roster);
+  const members = Object.values(state.roster).filter((m) => m.role !== "coordinator");
   const counts = { working: 0, waiting: 0, stopped: 0, killed: 0 };
   for (const m of members) {
     if (counts[m.state] !== undefined) counts[m.state]++;
@@ -86,8 +86,8 @@ export function renderStaticPanelHtml(snapshot, { tail = 14 } = {}) {
     <span class="name">@${escapeHtml(m.name)}</span>
     <span class="badge st-${escapeHtml(m.state)}">${escapeHtml(m.state)}</span>
   </div>
-  <div class="meta">${escapeHtml(m.role)} · ${escapeHtml(m.isolation)} · ${escapeHtml(m.model)}${
-    m.owner !== "coordinator" ? ` · helper of @${escapeHtml(m.owner)}` : ""
+  <div class="meta">${escapeHtml(m.role)} · ${escapeHtml(m.isolation)} · ${escapeHtml(m.model || "inherit")}${
+    m.owner && m.owner !== "coordinator" ? ` · helper of @${escapeHtml(m.owner)}` : ""
   }</div>
   <div class="meta mono">${m.branch ? escapeHtml(m.branch) : "no branch"} · ${escapeHtml(formatShortAge(m.updatedAt, nowMs))} ago</div>
 </div>`,
@@ -98,17 +98,20 @@ export function renderStaticPanelHtml(snapshot, { tail = 14 } = {}) {
     recent.length === 0
       ? `<div class="empty">No board posts yet.</div>`
       : recent
-          .map(
-            (e) => `<div class="post">
+          .map((e) => {
+            const author = e.agent || e.from || "coordinator";
+            const body = e.text ?? e.body ?? "";
+            const ts = (e.time || e.at || "").slice(11, 19);
+            return `<div class="post">
   <div class="post-head">
     <span class="mono seq">#${e.seq}</span>
-    <span class="from">@${escapeHtml(e.from)}</span>
-    <span class="kind">${escapeHtml(e.kind)}</span>
-    <span class="time mono">${escapeHtml(e.at.slice(11, 19))}</span>
+    <span class="from">@${escapeHtml(author)}</span>
+    <span class="kind">${escapeHtml(e.kind || "message")}</span>
+    <span class="time mono">${escapeHtml(ts)}</span>
   </div>
-  <div class="post-body">${renderMentionsHtml(e.body)}</div>
-</div>`,
-          )
+  <div class="post-body">${renderMentionsHtml(body)}</div>
+</div>`;
+          })
           .join("\n");
 
   const stallBanner = stalled.stalled
@@ -251,27 +254,27 @@ function readViewFiles(dir) {
 }
 
 function synthesizePlan(state, entries) {
-  const workers = Object.values(state.roster);
+  const workers = Object.values(state.roster).filter((w) => w.role !== "coordinator");
   const byGroup = new Map();
   const tasks = {};
   for (const w of workers) {
-    const groupKey = w.role || "general";
+    const groupKey = w.group || w.role || "workers";
     if (!byGroup.has(groupKey)) byGroup.set(groupKey, []);
     byGroup.get(groupKey).push(w.name);
-    const briefPost = entries.find(
-      (e) => e.kind === "brief" && (e.mentions || []).includes(w.name),
-    );
-    if (briefPost) {
-      const firstLine = String(briefPost.body || "")
-        .replace(new RegExp(`^@${w.name}\\b[\\s,:;-]*`, "i"), "")
-        .split("\n")[0]
-        .trim();
-      if (firstLine) tasks[w.name] = firstLine.slice(0, 120);
+    if (w.briefSummary) {
+      tasks[w.name] = w.briefSummary;
+    } else {
+      const briefPost = entries.find((e) => e.kind === "brief" && (e.mentions || []).includes(w.name));
+      if (briefPost) {
+        const raw = briefPost.text ?? briefPost.body ?? "";
+        const firstLine = String(raw).replace(new RegExp(`^@${w.name}\\b[\\s,:;-]*`, "i"), "").split("\n")[0].trim();
+        if (firstLine) tasks[w.name] = firstLine.slice(0, 120);
+      }
     }
   }
-  const threads = [...byGroup.entries()].map(([role, names], i) => ({
+  const threads = [...byGroup.entries()].map(([grp, names], i) => ({
     id: `t${i}`,
-    title: role.charAt(0).toUpperCase() + role.slice(1),
+    title: grp.charAt(0).toUpperCase() + grp.slice(1),
     goal: "",
     tasks: names,
   }));
@@ -281,8 +284,10 @@ function synthesizePlan(state, entries) {
 function extractFrames(entries) {
   const out = new Map();
   for (const e of entries) {
-    if (e.from === "coordinator") continue;
-    for (const g of String(e.body || "").matchAll(SHOT_RE)) {
+    const author = e.agent || e.from || "";
+    if (author === "coordinator") continue;
+    const text = String(e.text ?? e.body ?? "");
+    for (const g of text.matchAll(SHOT_RE)) {
       out.delete(g[1]);
       out.set(g[1], { path: g[1], seq: Number(e.seq) || 0, caption: String(g[2] || "").slice(0, 80) });
     }
@@ -293,41 +298,82 @@ function extractFrames(entries) {
 // Build the exact `/api/swarm` payload consumed by `assets/swarm_board/app.js` and `hive.js`.
 export function buildSwarmApiPayload(swarmId, { stallMinutes = 10 } = {}) {
   const snap = readSwarmSnapshot(swarmId, { stallMinutes });
-  const { dir, state, entries, stalled } = snap;
-  const rosterWorkers = Object.values(state.roster);
-  const names = ["coordinator", ...rosterWorkers.map((w) => w.name)];
+  const { dir, state, entries, stalled, channels, unreadByMember } = snap;
+  const hasCoord = Boolean(state.roster.coordinator);
+  const rosterList = hasCoord
+    ? Object.values(state.roster)
+    : [
+        {
+          name: "coordinator",
+          role: "coordinator",
+          state: Object.values(state.roster).some((w) => w.state === "working") ? "waiting" : "working",
+          threadId: state.coordinatorThreadId || "",
+          model: "",
+          isolation: "shared",
+          workspaceMode: "inherit",
+          branch: "",
+          steps: 0,
+          activity: "",
+          activityKind: "",
+          lastReadSeq: 0,
+          channels: [ALL],
+          updatedAt: state.updatedAt,
+        },
+        ...Object.values(state.roster),
+      ];
 
+  const names = rosterList.map((m) => m.name);
   const postStats = new Map();
   const edgeMap = new Map();
 
   const messages = entries.map((e) => {
     const seq = Number(e.seq) || 0;
-    const agent = String(e.from || "coordinator");
-    const text = String(e.body || "");
-    const time = e.at || "";
+    const agent = String(e.agent || e.from || "coordinator");
+    const text = String(e.text ?? e.body ?? "");
+    const time = e.time || e.at || "";
     const ts = Date.parse(time) || null;
+    const chan = channelOf(e);
+    const control = e.control || null;
+
+    if (control) {
+      return { seq, agent, author: agent, text, time, ts, mentions: [], all: false, isAll: false, channel: chan, control };
+    }
+
     const { mentions, all } = mentionsOf(text, names);
+    const chanMentions = Array.isArray(e.channel_mentions) ? e.channel_mentions : [];
+    const viaChannel = chanMentions.length
+      ? rosterList
+          .filter((m) => {
+            if (m.name === agent || mentions.includes(m.name)) return false;
+            const eff = effectiveChannels(m.role, m.channels, m.name);
+            return eff.includes(ALL) || chanMentions.some((c) => eff.includes(c));
+          })
+          .map((m) => m.name)
+      : [];
 
     const cur = postStats.get(agent) || { posts: 0, lastPostSeq: 0, lastPostTime: "", lastPostTs: null };
     postStats.set(agent, { posts: cur.posts + 1, lastPostSeq: seq, lastPostTime: time, lastPostTs: ts });
 
+    const direct = new Set([...mentions, ...viaChannel]);
     const targets = new Set(all ? names : mentions);
+    for (const n of direct) targets.add(n);
     targets.delete(agent);
     for (const to of targets) {
       const key = `${agent}\0${to}`;
       const edge = edgeMap.get(key) || { from: agent, to, count: 0, direct: 0, viaAll: 0 };
       edge.count += 1;
-      if (mentions.includes(to)) edge.direct += 1;
+      if (direct.has(to)) edge.direct += 1;
       else edge.viaAll += 1;
       edgeMap.set(key, edge);
     }
 
     return {
       seq,
-      channel: "main",
+      ...(chan !== MAIN ? { channel: chan } : {}),
       agent,
       author: agent,
       mentions,
+      ...(chanMentions.length ? { channel_mentions: chanMentions, via_channel: viaChannel } : {}),
       all,
       isAll: all,
       text,
@@ -337,55 +383,45 @@ export function buildSwarmApiPayload(swarmId, { stallMinutes = 10 } = {}) {
   });
 
   const head = entries.length ? Number(entries[entries.length - 1].seq) || entries.length : 0;
-  const anyWorking = rosterWorkers.some((w) => w.state === "working");
-  const coordStats = postStats.get("coordinator") || { posts: 0, lastPostSeq: 0, lastPostTime: "", lastPostTs: null };
 
-  const members = [
-    {
-      name: "coordinator",
-      role: "coordinator",
-      status: anyWorking ? "waiting" : "working",
-      state: anyWorking ? "waiting" : "working",
-      killed: false,
-      conversation_id: state.coordinatorThreadId || "",
-      model: "",
-      workspace_mode: "inherit",
-      workspace: "",
-      steps: coordStats.posts,
-      activity: anyWorking ? "Coordinating active workers" : "",
-      activityKind: anyWorking ? "tool" : "",
-      unread: 0,
-      last_read_seq: head,
-      narrator: false,
-      roleWorker: false,
-      ...coordStats,
-    },
-    ...rosterWorkers.map((w) => {
-      const st = postStats.get(w.name) || { posts: 0, lastPostSeq: 0, lastPostTime: "", lastPostTs: null };
-      const status = w.state === "stopped" ? "waiting" : w.state;
+  const members = rosterList
+    .map((m) => {
+      const st = postStats.get(m.name) || { posts: 0, lastPostSeq: 0, lastPostTime: "", lastPostTs: null };
+      const status = m.state === "stopped" ? "waiting" : m.state;
+      const role = m.role === "coordinator" || m.role === "monitor" || m.role === "narrator" || m.role === "verifier" ? m.role : "worker";
+      const effChans = channels.length ? effectiveChannels(role, m.channels, m.name) : undefined;
+      const failure = m.lastError
+        ? { kind: m.pausedQuota ? "quota" : "error", text: m.lastError }
+        : null;
       return {
-        name: w.name,
-        role: w.role === "monitor" || w.role === "narrator" ? w.role : "worker",
-        addedBy: w.owner,
+        name: m.name,
+        role,
+        addedBy: m.owner || "coordinator",
         status,
-        state: w.state,
-        killed: w.state === "killed",
-        conversation_id: w.threadId || "",
-        model: w.model || "",
-        workspace_mode: w.isolation === "worktree" ? "share" : "inherit",
-        workspace: w.branch || "",
-        steps: st.posts,
-        activity: w.branch ? `${w.role} · ${w.branch}` : w.role,
-        activityKind: w.state === "working" ? "tool" : "",
-        unread: 0,
-        last_read_seq: head,
-        narrator: w.role === "narrator",
-        roleWorker: w.role === "monitor" || w.role === "narrator",
-        transcriptMtime: Date.parse(w.updatedAt) || 0,
+        state: m.state,
+        killed: m.state === "killed",
+        conversation_id: m.threadId || "",
+        model: m.model || "",
+        workspace_mode: m.workspaceMode || (m.isolation === "worktree" ? "share" : "inherit"),
+        workspace: m.branch || "",
+        wake_mode: m.wakeMode || "mentions",
+        wait_since: Number(m.waitSince) || 0,
+        last_read_seq: Number(m.lastReadSeq) || 0,
+        unread: unreadByMember[m.name] ?? Math.max(0, head - (Number(m.lastReadSeq) || 0)),
+        steps: m.steps || st.posts,
+        activity: m.activity || (m.branch ? `${m.role} · ${m.branch}` : ""),
+        activityKind: m.activityKind || (m.state === "working" ? "tool" : ""),
+        narrator: role === "narrator",
+        roleWorker: role === "monitor" || role === "narrator",
+        failure,
+        pausedQuota: Boolean(m.pausedQuota),
+        lastError: m.lastError || "",
+        transcriptMtime: Date.parse(m.updatedAt) || 0,
+        ...(effChans ? { channels: effChans } : {}),
         ...st,
       };
-    }),
-  ];
+    })
+    .sort((a, b) => (a.role === "coordinator" ? 0 : 1) - (b.role === "coordinator" ? 0 : 1) || a.name.localeCompare(b.name));
 
   const { view, rawView } = readViewFiles(dir);
   const pf = readOptionalFile(path.join(dir, "plan.json"), VIEW_MAX_BYTES);
@@ -394,23 +430,39 @@ export function buildSwarmApiPayload(swarmId, { stallMinutes = 10 } = {}) {
     try {
       const parsed = JSON.parse(pf.text ?? "");
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) plan = parsed;
-    } catch {
-      // Ignore invalid plan.json; fall back to synthesized plan.
-    }
+    } catch {}
   }
   if (!plan) plan = synthesizePlan(state, entries);
 
-  const systemAttention = stalled.workingStalled.map((w) => ({
-    id: `sys-${w.name}-stuck`,
-    kind: "stuck",
-    member: w.name,
-    conversation_id: w.threadId,
-    text: `${w.name}: no progress, and not waiting on the board`,
-    detail: "",
-    since: Date.now() - w.idleMs,
-  }));
+  const systemAttention = [];
+  for (const m of members) {
+    if (m.killed || m.role === "coordinator" || m.roleWorker) continue;
+    if (m.failure) {
+      systemAttention.push({
+        id: `sys-${m.name}-${m.failure.kind}`,
+        kind: m.failure.kind,
+        member: m.name,
+        conversation_id: m.conversation_id,
+        text: `${m.name}: last step failed (${m.failure.kind})`,
+        detail: m.failure.text,
+      });
+    }
+  }
+  for (const w of stalled.workingStalled) {
+    if (systemAttention.some((a) => a.member === w.name)) continue;
+    systemAttention.push({
+      id: `sys-${w.name}-stuck`,
+      kind: "stuck",
+      member: w.name,
+      conversation_id: w.threadId,
+      text: `${w.name}: no progress, and not waiting on the board`,
+      detail: "",
+      since: Date.now() - w.idleMs,
+    });
+  }
 
   const frames = extractFrames(entries);
+  const membersRawFile = readOptionalFile(path.join(dir, "members.json"), RAW_TAIL_BYTES);
 
   const payload = {
     conversationId: state.swarmId,
@@ -419,9 +471,11 @@ export function buildSwarmApiPayload(swarmId, { stallMinutes = 10 } = {}) {
     member: "coordinator",
     title: state.title,
     objective: state.goal,
+    status: state.status || "running",
     head,
     members,
     messages,
+    ...(channels.length ? { channels } : {}),
     edges: [...edgeMap.values()],
     narrator: null,
     narratorState: "absent",
@@ -436,7 +490,7 @@ export function buildSwarmApiPayload(swarmId, { stallMinutes = 10 } = {}) {
     systemAttention,
     dir,
     raw: {
-      members: JSON.stringify({ title: state.title, members: state.roster }, null, 2),
+      members: membersRawFile.text || JSON.stringify({ title: state.title, members: state.roster }, null, 2),
       board: readTail(path.join(dir, "board.jsonl"), RAW_TAIL_BYTES),
       view: rawView,
     },
@@ -508,7 +562,6 @@ function sendJson(res, status, data) {
 }
 
 export function createPanelServer(swarmId, { stallMinutes = 10 } = {}) {
-  // Validate swarm exists immediately so bad swarmId fails fast.
   readSwarmSnapshot(swarmId, { stallMinutes });
   const preloadJs = buildPreloadJs(swarmId);
 
