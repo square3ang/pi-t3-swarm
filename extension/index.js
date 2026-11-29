@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_MAX_SHARDS_PER_ADD,
   DEFAULT_MAX_WORKERS,
+  MAX_AUTO_VERIFIER_SPAWNS,
   POST_RATE_LIMIT_PER_MINUTE,
   findGlobConflicts,
   resolveT3Isolation,
@@ -147,13 +148,115 @@ async function ensureLivePanel(swarmId, t3Bridge, { openPreview = true } = {}) {
   return { port, url, previewOpened, ...(previewError ? { previewError } : {}) };
 }
 
-export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel = true } = {}) {
+export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel = true, autoSpawnVerifier = true } = {}) {
   return function t3SwarmExtension(pi) {
     let coordinatorModeRequested = false;
     let activeSwarmId = "";
     let panelOpenedForSwarm = new Set();
     let disablePanel = !autoPanel;
+    let enableAutoVerifier = autoSpawnVerifier;
     const postTimestamps = new Map();
+
+    function buildCoverageNudge(state) {
+      const unassigned = computeUnassignedUnits(state);
+      if (unassigned.length === 0) return null;
+      const liveWorkers = Object.values(state.roster).filter(
+        (m) => m.state !== "killed" && m.role === "worker",
+      ).length;
+      if (liveWorkers >= DEFAULT_MAX_WORKERS) {
+        return `@coordinator [coverage] ${unassigned.length} unit(s) unassigned and worker cap ${DEFAULT_MAX_WORKERS} is reached. Finish current tracks so units free, or group remaining units.`;
+      }
+      return `@coordinator [coverage] ${unassigned.length} unit(s) unassigned, ${liveWorkers} worker(s) live (cap ${DEFAULT_MAX_WORKERS}). Spawn one worker per unit, group units via add{task_ids:[...]}, or shard with add{tasks}.`;
+    }
+
+    async function maybeAutoSpawnVerifier(swarmId, state, triggerPost, author) {
+      if (!enableAutoVerifier || state.status !== "running") return null;
+      if (author.role !== "worker") return null;
+      if (!/\[done\]/i.test(String(triggerPost.text || ""))) return null;
+
+      const verifiers = Object.values(state.roster).filter((m) => m.role === "verifier");
+      const activeVerifier = verifiers.find((v) => v.state === "working");
+      if (activeVerifier) {
+        return { status: "in_progress", verifier: activeVerifier.name };
+      }
+      if (verifiers.length >= MAX_AUTO_VERIFIER_SPAWNS) {
+        return { status: "cap_reached", max: MAX_AUTO_VERIFIER_SPAWNS };
+      }
+      if (!t3Bridge.isAvailable()) {
+        return { status: "unavailable", reason: "T3 bridge unavailable" };
+      }
+
+      // Always spawn a fresh verifier delegate (T3 rule: independent review is a new delegate_task).
+      let idx = verifiers.length + 1;
+      let verifierName = idx === 1 ? "verifier" : `verifier-${idx}`;
+      while (state.roster[verifierName]) {
+        idx += 1;
+        verifierName = `verifier-${idx}`;
+      }
+
+      const doneWorkers = Object.values(state.roster)
+        .filter((m) => m.role === "worker" && m.state !== "killed")
+        .map((m) => `@${m.name}`);
+      const brief = [
+        `[verify] Verify completed work reported by @${author.name} in #${triggerPost.seq}.`,
+        `Active/completed worker tracks: ${doneWorkers.join(", ") || `@${author.name}`}.`,
+        `Read the board via \`read_board\`, inspect diffs/branches and run concrete checks. Post FAIL with file:line to the owning @worker if issues remain, or PASS to @coordinator once all ready tracks pass.`,
+      ].join("\n");
+
+      try {
+        const openingPrompt = buildMemberOpeningPrompt({
+          swarmId,
+          name: verifierName,
+          role: "verifier",
+          owner: "coordinator",
+          brief,
+          workspaceMode: "inherit",
+          ownedGlobs: [],
+          channels: ["main"],
+          allowHelpers: false,
+        });
+        const delegated = await t3Bridge.delegateTask({
+          task: openingPrompt,
+          title: `[swarm:${state.title}] @${verifierName} (verifier)`,
+          role: "review",
+          isolation: "shared",
+          mode: "async",
+        });
+        addMember(swarmId, {
+          name: verifierName,
+          role: "verifier",
+          owner: "coordinator",
+          isolation: "shared",
+          workspaceMode: "inherit",
+          model: "inherit",
+          threadId: delegated.childThreadId,
+          taskId: delegated.taskId,
+          link: delegated.link,
+          group: "verifier",
+          briefSummary: `Verify #${triggerPost.seq} (@${author.name})`,
+          allowHelpers: false,
+          channels: [],
+        });
+        const { entry: briefPost } = appendPost(swarmId, {
+          from: "coordinator",
+          channel: "main",
+          text: `@${verifierName} ${brief}`,
+          kind: "brief",
+        });
+        return {
+          status: "spawned",
+          name: verifierName,
+          threadId: delegated.childThreadId,
+          taskId: delegated.taskId,
+          brief_seq: briefPost.seq,
+        };
+      } catch (err) {
+        return {
+          status: "deferred",
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
 
     function currentThreadId(ctx) {
       return t3Bridge.getCurrentThreadId() || ctx?.sessionManager?.getSessionId?.() || "local-coordinator";
@@ -265,6 +368,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
           topic: { type: "string", description: "Channel topic for create." },
           members: { type: "array", items: { type: "string" }, description: "Member names for channel subscribe/unsubscribe/create." },
           panel: { type: "boolean", description: "Set false to skip auto-opening the Preview panel." },
+          auto_verifier: { type: "boolean", description: "Set false to disable auto-spawning a fresh @verifier on worker [done]." },
           summary: { type: "string", description: "Completion summary for action:'complete'." },
           cleanup: { type: "boolean", description: "Remove temporary board dir on complete (default true)." },
           fork: { type: "string", description: "Unsupported on T3 Code; returns guidance." },
@@ -274,6 +378,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
         const input = params || {};
         const action = String(input.action || "");
         if (input.panel === false) disablePanel = true;
+        if (typeof input.auto_verifier === "boolean") enableAutoVerifier = input.auto_verifier;
 
         try {
           if (action === "models") {
@@ -519,11 +624,13 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
 
             syncStatusBar(ctx);
             const updatedState = getSwarm(swarmId);
+            const coverageNudge = buildCoverageNudge(updatedState);
             return toolJson({
               ok: true,
               swarm_id: swarmId,
               spawned,
               unassigned_units: computeUnassignedUnits(updatedState),
+              ...(coverageNudge ? { coverage_nudge: coverageNudge } : {}),
               ...(panelInfo ? { panel: panelInfo } : {}),
             });
           }
@@ -635,6 +742,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
             kind: params?.kind || "message",
           });
           const wakeResults = await wakeController.notifyAfterPost(swarmId, freshState, entry);
+          const autoVerifier = await maybeAutoSpawnVerifier(swarmId, freshState, entry, caller);
           syncStatusBar(ctx);
           return toolJson({
             ok: true,
@@ -644,6 +752,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
             channel_mentions: entry.channel_mentions,
             all: entry.all,
             wakes: wakeResults,
+            ...(autoVerifier ? { auto_verifier: autoVerifier } : {}),
           });
         } catch (err) {
           return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) }, { isError: true });
@@ -744,12 +853,16 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
           activityKind: "tool",
         });
         syncStatusBar(ctx);
+        const coverageNudge = member.role === "coordinator" ? buildCoverageNudge(state) : null;
         return toolJson({
           ok: true,
           status: "waiting",
           wait_since: head,
           wake_mode: mentionsOnly ? "mentions" : "any",
-          next: "End your turn now without further tool calls. T3 Code will resume this thread automatically when mentioned or when delegated workers complete.",
+          ...(coverageNudge ? { coverage_nudge: coverageNudge } : {}),
+          next: coverageNudge
+            ? "Unassigned plan units remain below worker cap — consider spawning workers for them first, or end your turn to wait for current workers."
+            : "End your turn now without further tool calls. T3 Code will resume this thread automatically when mentioned or when delegated workers complete.",
         });
       },
     });

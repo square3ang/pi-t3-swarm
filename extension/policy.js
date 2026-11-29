@@ -1,7 +1,8 @@
 // Role, ownership, and concurrency policy guards (adapted from opencode-swarm/src/policy.ts).
 
-export const DEFAULT_MAX_WORKERS = 8;
+export const DEFAULT_MAX_WORKERS = 6;
 export const DEFAULT_MAX_SHARDS_PER_ADD = 8;
+export const MAX_AUTO_VERIFIER_SPAWNS = 3;
 export const POST_RATE_LIMIT_PER_MINUTE = 60;
 
 const VALID_ROLES = new Set(["worker", "verifier", "monitor", "narrator"]);

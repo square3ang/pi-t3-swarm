@@ -138,6 +138,12 @@ test("Pi extension full AGY/opencode-swarm lifecycle: plan, sharded add, auto-wa
       ["dev-1", "dev-2"],
     );
     assert.equal(added.spawned[0].isolation, "worktree");
+    // Unassigned plan units trigger explicit [coverage] nudge
+    assert.match(added.coverage_nudge, /\[coverage\].*2 unit\(s\) unassigned/);
+
+    // Coordinator swarm_wait also reports coverage_nudge while unassigned units remain
+    const coordWait = (await coord.callTool("swarm_wait", { mentions_only: true })).details;
+    assert.match(coordWait.coverage_nudge, /\[coverage\]/);
 
     const verifierAdded = (
       await coord.callTool("swarm", {
@@ -227,10 +233,24 @@ test("Pi extension full AGY/opencode-swarm lifecycle: plan, sharded add, auto-wa
     const afterReadSnap = buildSwarmApiPayload(swarmId);
     assert.equal(afterReadSnap.members.find((m) => m.name === "dev-1").unread, 0);
 
-    // 10. before_agent_start injects coordinator protocol section cleanly
+    // 10. before_agent_start injects coordinator protocol including sizing rules
     const sections = {};
     await coord.emit("before_agent_start", { systemPromptOptions: { sections } });
     assert.match(sections["t3-swarm"], /Swarm Coordinator/);
+    assert.match(sections["t3-swarm"], /Sizing the swarm/);
+
+    // 10b. Worker posting [done] auto-spawns a fresh verifier (verifier-2 since `verifier` already exists and is waiting)
+    const donePost = (await dev1.callTool("post_message", { body: "[done] @coordinator Backend PKCE complete." })).details;
+    assert.equal(donePost.ok, true);
+    assert.equal(donePost.auto_verifier.status, "spawned");
+    assert.equal(donePost.auto_verifier.name, "verifier-2");
+    assert.ok(
+      mcpCalls.some((c) => c.name === "delegate_task" && c.args.role === "review" && c.args.isolation === "shared" && String(c.args.title).includes("@verifier-2")),
+    );
+    // While verifier-2 is working, another [done] does NOT spawn a duplicate verifier
+    const donePost2 = (await dev2.callTool("post_message", { body: "[done] @coordinator Frontend login complete." })).details;
+    assert.equal(donePost2.auto_verifier.status, "in_progress");
+    assert.equal(donePost2.auto_verifier.verifier, "verifier-2");
 
     // 11. Complete swarm cancels remaining tasks and cleans up
     const done = (await coord.callTool("swarm", { action: "complete", summary: "PKCE shipped" })).details;
