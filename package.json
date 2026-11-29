@@ -1,10 +1,10 @@
 {
   "name": "pi-t3-swarm",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "AGY/opencode-swarm multi-agent Pi extension + live swarm_board panel on T3 Code orchestration",
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi", "pi-package", "pi-extension", "pi-skill", "t3-code", "swarm", "multi-agent", "orchestration"],
+  "keywords": ["pi", "pi-package", "pi-extension", "t3-code", "swarm", "multi-agent", "orchestration"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/square3ang/pi-t3-swarm.git"
@@ -13,7 +13,6 @@
     "test": "node --test scripts/*.test.mjs extension/*.test.mjs"
   },
   "pi": {
-    "extensions": ["./extension/index.js"],
-    "skills": ["."]
+    "extensions": ["./extension/index.js"]
   }
 }

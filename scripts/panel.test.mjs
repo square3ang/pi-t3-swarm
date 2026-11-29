@@ -6,8 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { addMember, appendPost, cleanupSwarm, createSwarm, updateMember } from "../extension/store.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BOARD = path.join(__dirname, "board.mjs");
 const PANEL = path.join(__dirname, "panel.mjs");
 
 const TINY_PNG = Buffer.from(
@@ -17,13 +18,6 @@ const TINY_PNG = Buffer.from(
 
 function makeRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "t3-swarm-panel-test-"));
-}
-
-function runScript(script, root, args) {
-  return execFileSync(process.execPath, [script, ...args], {
-    env: { ...process.env, T3_SWARM_ROOT: root },
-    encoding: "utf8",
-  });
 }
 
 function startPanelProcess(root, swarmId) {
@@ -57,43 +51,34 @@ function startPanelProcess(root, swarmId) {
 }
 
 test("panel serve exposes authentic swarm_board assets, /api/swarm, /api/frame, and cleanup stops it", async () => {
+  const prevRoot = process.env.T3_SWARM_ROOT;
   const root = makeRoot();
+  process.env.T3_SWARM_ROOT = root;
   let child;
   try {
-    runScript(BOARD, root, ["init", "--id", "live-1", "--title", "Live Swarm", "--goal", "Build panel"]);
-    runScript(BOARD, root, [
-      "register",
-      "live-1",
-      "--name",
-      "worker-1",
-      "--role",
-      "implementation",
-      "--isolation",
-      "worktree",
-      "--thread-id",
-      "thr_1",
-      "--task-id",
-      "tsk_1",
-      "--brief",
-      "Implement backend",
-    ]);
+    createSwarm({ id: "live-1", title: "Live Swarm", goal: "Build panel" });
+    addMember("live-1", {
+      name: "worker-1",
+      role: "worker",
+      isolation: "worktree",
+      workspaceMode: "share",
+      threadId: "thr_1",
+      taskId: "tsk_1",
+      briefSummary: "Implement backend",
+    });
+    appendPost("live-1", { from: "coordinator", text: "@worker-1 Implement backend", kind: "brief" });
     const shotPath = path.join(root, "live-1", "ui.png");
     fs.writeFileSync(shotPath, TINY_PNG);
-    runScript(BOARD, root, [
-      "post",
-      "live-1",
-      "--from",
-      "worker-1",
-      "--body",
-      `@coordinator Done\nScreenshot: ${shotPath} | Dashboard view`,
-    ]);
-    runScript(BOARD, root, ["state", "live-1", "worker-1", "waiting", "--branch", "swarm/worker-1"]);
+    appendPost("live-1", {
+      from: "worker-1",
+      text: `@coordinator Done\nScreenshot: ${shotPath} | Dashboard view`,
+    });
+    updateMember("live-1", "worker-1", { state: "waiting", branch: "swarm/worker-1" });
 
     const started = await startPanelProcess(root, "live-1");
     child = started.child;
     const base = started.info.url.replace(/\/$/, "");
 
-    // Authentic swarm_board assets
     for (const [p, re] of [
       ["/", /swarm-board/],
       ["/preload.js", /window\.sidecar/],
@@ -107,7 +92,6 @@ test("panel serve exposes authentic swarm_board assets, /api/swarm, /api/frame, 
       assert.match(await r.text(), re);
     }
 
-    // GET /api/swarm + etag
     const stateRes = await fetch(`${base}/api/swarm`);
     assert.equal(stateRes.status, 200);
     const snap = await stateRes.json();
@@ -124,54 +108,49 @@ test("panel serve exposes authentic swarm_board assets, /api/swarm, /api/frame, 
     const sameRes = await fetch(`${base}/api/swarm?etag=${encodeURIComponent(snap.etag)}`);
     assert.equal((await sameRes.json()).unchanged, true);
 
-    // /api/frame allows listed screenshot and rejects arbitrary paths
     const imgRes = await fetch(`${base}/api/frame?path=${encodeURIComponent(shotPath)}`);
     assert.equal(imgRes.status, 200);
     assert.equal(imgRes.headers.get("content-type"), "image/png");
     const badImg = await fetch(`${base}/api/frame?path=${encodeURIComponent("/etc/passwd")}`);
     assert.equal(badImg.status, 404);
 
-    // board.mjs cleanup terminates the panel process automatically
+    // cleanupSwarm terminates the panel process automatically
     const exitPromise = new Promise((res) => child.once("exit", res));
-    const cleaned = JSON.parse(runScript(BOARD, root, ["cleanup", "live-1", "--json"]));
+    const cleaned = cleanupSwarm("live-1");
     assert.equal(cleaned.removed, true);
     assert.equal(cleaned.panelStopped, true);
     await exitPromise;
   } finally {
     if (child && child.exitCode === null) child.kill("SIGKILL");
+    if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = prevRoot;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
 test("panel render outputs T3 html_render-compliant HTML and escapes XSS", () => {
+  const prevRoot = process.env.T3_SWARM_ROOT;
   const root = makeRoot();
+  process.env.T3_SWARM_ROOT = root;
   try {
-    runScript(BOARD, root, [
-      "init",
-      "--id",
-      "xss-1",
-      "--title",
-      `<script>alert("t")</script>`,
-      "--goal",
-      `Test <img src=x onerror=alert(1)>`,
-    ]);
-    runScript(BOARD, root, [
-      "register",
-      "xss-1",
-      "--name",
-      "alice",
-      "--role",
-      "research",
-      "--thread-id",
-      "thr_a",
-      "--task-id",
-      "tsk_a",
-      "--brief",
-      "Check @coordinator <b>bold</b>",
-    ]);
+    createSwarm({
+      id: "xss-1",
+      title: `<script>alert("t")</script>`,
+      goal: `Test <img src=x onerror=alert(1)>`,
+    });
+    addMember("xss-1", {
+      name: "alice",
+      role: "worker",
+      threadId: "thr_a",
+      taskId: "tsk_a",
+    });
+    appendPost("xss-1", { from: "coordinator", text: "@alice Check @coordinator <b>bold</b>", kind: "brief" });
 
     const outFile = path.join(root, "summary.html");
-    runScript(PANEL, root, ["render", "xss-1", "--out", outFile]);
+    execFileSync(process.execPath, [PANEL, "render", "xss-1", "--out", outFile], {
+      env: { ...process.env, T3_SWARM_ROOT: root },
+      encoding: "utf8",
+    });
     const html = fs.readFileSync(outFile, "utf8");
 
     assert.doesNotMatch(html, /<script>/i);
@@ -180,6 +159,8 @@ test("panel render outputs T3 html_render-compliant HTML and escapes XSS", () =>
     assert.match(html, /var\(--card\)/);
     assert.doesNotMatch(html, /100vh|height:\s*100%/i);
   } finally {
+    if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = prevRoot;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

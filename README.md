@@ -21,11 +21,10 @@ An AGY / [opencode-swarm](https://github.com/aankekek/opencode-swarm)-style mult
 pi install git:github.com/square3ang/pi-t3-swarm
 ```
 
-### Option 2 — Local clone into Pi skills + extensions
+### Option 2 — Local clone into Pi extensions
 
 ```sh
-git clone https://github.com/square3ang/pi-t3-swarm.git ~/.pi/agent/skills/t3-swarm
-ln -s ~/.pi/agent/skills/t3-swarm ~/.pi/agent/extensions/t3-swarm
+git clone https://github.com/square3ang/pi-t3-swarm.git ~/.pi/agent/extensions/t3-swarm
 ```
 
 Then in any Pi thread inside T3 Code:
