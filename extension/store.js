@@ -272,6 +272,8 @@ export function createSwarm({ id, title, goal = "", coordinatorThreadId = "", co
       createdAt: at,
       updatedAt: at,
       nextSeq: 1,
+      lastMonitorNudgeSeq: 0,
+      monitorNudgeCount: 0,
       plan: goal ? { goal, units: [] } : null,
       channels: {
         main: { name: "main", topic: "Shared board", createdBy: "coordinator", archived: false },
@@ -287,9 +289,11 @@ export function createSwarm({ id, title, goal = "", coordinatorThreadId = "", co
           threadId: coordinatorThreadId || "",
           taskId: "",
           state: "working",
+          trackStatus: "done",
           wakeMode: "mentions",
           waitSince: 0,
           lastReadSeq: 0,
+          lastPostSeq: 0,
           lastWakeSeq: 0,
           branch: "",
           group: "coordinator",
@@ -409,9 +413,11 @@ export function addMember(
       taskId,
       link,
       state: "working",
+      trackStatus: role === "worker" ? "open" : "done",
       wakeMode: role === "narrator" ? "any" : "mentions",
       waitSince: 0,
       lastReadSeq: 0,
+      lastPostSeq: 0,
       lastWakeSeq: 0,
       branch,
       group: group || validName.replace(/-\d+$/, ""),
@@ -469,9 +475,11 @@ export function updateMember(swarmId, name, patch) {
       "link",
       "branch",
       "model",
+      "trackStatus",
       "wakeMode",
       "waitSince",
       "lastReadSeq",
+      "lastPostSeq",
       "lastWakeSeq",
       "activity",
       "activityKind",
@@ -555,13 +563,52 @@ function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "mess
   fs.appendFileSync(path.join(dir, "board.jsonl"), `${JSON.stringify(entry)}\n`, "utf8");
   state.nextSeq = seq + 1;
   state.updatedAt = at;
-  if (state.roster[author]) {
-    state.roster[author].updatedAt = at;
-    state.roster[author].lastReadSeq = Math.max(state.roster[author].lastReadSeq || 0, seq);
+  const authorMember = state.roster[author];
+  if (authorMember) {
+    authorMember.updatedAt = at;
+    authorMember.lastReadSeq = Math.max(authorMember.lastReadSeq || 0, seq);
+    if (!control) {
+      authorMember.lastPostSeq = Math.max(authorMember.lastPostSeq || 0, seq);
+      if (authorMember.role === "worker") {
+        if (/\[done\]/i.test(body) && !/\[blocked\]/i.test(body)) {
+          authorMember.trackStatus = "done";
+        } else if (/\[blocked\]|\[reopened\]/i.test(body)) {
+          authorMember.trackStatus = "open";
+        }
+      }
+      if (
+        kind !== "brief" &&
+        ((authorMember.role === "verifier" && /\bFAIL\b/i.test(body)) ||
+          (authorMember.role === "coordinator" && /\[reopen(?:ed)?\]/i.test(body)))
+      ) {
+        for (const targetName of mentions) {
+          const target = state.roster[targetName];
+          if (target && target.role === "worker" && target.state !== "killed") {
+            target.trackStatus = "open";
+          }
+        }
+      }
+    }
   }
   writeJsonAtomic(path.join(dir, "state.json"), state);
   writeMirrorsUnlocked(dir, state);
   return { entry, state };
+}
+
+export function readBoardEntries(swarmId) {
+  const dir = swarmDirOf(swarmId);
+  return readBoardEntriesUnlocked(dir);
+}
+
+export function updateMonitorNudge(swarmId, seq, count) {
+  const dir = swarmDirOf(swarmId);
+  return withDirLock(dir, () => {
+    const state = readStateUnlocked(dir);
+    state.lastMonitorNudgeSeq = Number(seq) || 0;
+    state.monitorNudgeCount = Number(count) || 0;
+    writeJsonAtomic(path.join(dir, "state.json"), state);
+    return state;
+  });
 }
 
 export function appendPost(swarmId, args) {

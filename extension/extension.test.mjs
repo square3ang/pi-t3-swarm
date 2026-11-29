@@ -6,10 +6,12 @@ import path from "node:path";
 import test from "node:test";
 
 import { createT3SwarmExtension } from "./index.js";
+import { hasFreshVerifierPass, startStallMonitor } from "./monitor.js";
 import { createT3Bridge, invokeT3Mcp } from "./t3-bridge.js";
+import { createWakeController } from "./wake.js";
 import { buildSwarmApiPayload } from "../scripts/panel.mjs";
 
-function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false }) {
+function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false, cwd = "/repo", monitorIntervalMs = 0 }) {
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
@@ -34,6 +36,7 @@ function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false
   };
 
   const ctx = {
+    cwd,
     sessionManager: { getSessionId: () => threadId },
     ui: {
       setStatus(k, v) {
@@ -55,7 +58,7 @@ function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false
     openPreviewPort: async (port) => invoke("preview_open", { port }),
   };
 
-  const ext = createT3SwarmExtension({ t3Bridge, autoPanel });
+  const ext = createT3SwarmExtension({ t3Bridge, autoPanel, monitorIntervalMs });
   ext(pi);
 
   return {
@@ -182,17 +185,18 @@ test("Pi extension full AGY/opencode-swarm lifecycle: plan, sharded add, auto-wa
     ).details;
     assert.equal(posted.ok, true);
 
-    // Verify automatic t3_thread_send woke @dev-2, while @verifier was NOT woken via t3_thread_send (fresh review rule!)
+    // Verify automatic t3_thread_send woke @dev-2, while @verifier wasn't subscribed to #api
     const dev2Wake = posted.wakes.find((w) => w.name === "dev-2");
     assert.equal(dev2Wake.status, "woken");
     assert.equal(dev2Wake.threadId, added.spawned[1].threadId);
     assert.ok(mcpCalls.some((c) => c.name === "t3_thread_send" && c.args.threadId === added.spawned[1].threadId));
 
-    // When coord mentions @verifier on main, wake controller reports needs_fresh_verifier instead of calling t3_thread_send
+    // When coord mentions @verifier on main, wake controller wakes the existing @verifier via t3_thread_send!
     const verPost = (await coord.callTool("post_message", { body: "@verifier re-check PKCE" })).details;
     const verWake = verPost.wakes.find((w) => w.name === "verifier");
-    assert.equal(verWake.status, "needs_fresh_verifier");
-    assert.ok(!mcpCalls.some((c) => c.name === "t3_thread_send" && c.args.threadId === verifierAdded.spawned[0].threadId));
+    assert.equal(verWake.status, "woken");
+    assert.ok(mcpCalls.some((c) => c.name === "t3_thread_send" && c.args.threadId === verifierAdded.spawned[0].threadId));
+    await verifier.emit("agent_end"); // return verifier to waiting for step 10b
 
     // 5. dev-1 calls swarm_wait when no unread mentions -> parks as waiting
     const waited = (await dev1.callTool("swarm_wait", { mentions_only: true })).details;
@@ -239,18 +243,15 @@ test("Pi extension full AGY/opencode-swarm lifecycle: plan, sharded add, auto-wa
     assert.match(sections["t3-swarm"], /Swarm Coordinator/);
     assert.match(sections["t3-swarm"], /Sizing the swarm/);
 
-    // 10b. Worker posting [done] auto-spawns a fresh verifier (verifier-2 since `verifier` already exists and is waiting)
+    // 10b. Worker posting [done] reuses/wakes existing waiting @verifier (no duplicate verifier-2 spawned!)
     const donePost = (await dev1.callTool("post_message", { body: "[done] @coordinator Backend PKCE complete." })).details;
     assert.equal(donePost.ok, true);
-    assert.equal(donePost.auto_verifier.status, "spawned");
-    assert.equal(donePost.auto_verifier.name, "verifier-2");
-    assert.ok(
-      mcpCalls.some((c) => c.name === "delegate_task" && c.args.role === "review" && c.args.isolation === "shared" && String(c.args.title).includes("@verifier-2")),
-    );
-    // While verifier-2 is working, another [done] does NOT spawn a duplicate verifier
+    assert.equal(donePost.auto_verifier.status, "woken");
+    assert.equal(donePost.auto_verifier.name, "verifier");
+    // While verifier is working, another [done] does NOT spawn a duplicate verifier
     const donePost2 = (await dev2.callTool("post_message", { body: "[done] @coordinator Frontend login complete." })).details;
     assert.equal(donePost2.auto_verifier.status, "in_progress");
-    assert.equal(donePost2.auto_verifier.verifier, "verifier-2");
+    assert.equal(donePost2.auto_verifier.verifier, "verifier");
 
     // 11. Complete swarm cancels remaining tasks and cleans up
     const done = (await coord.callTool("swarm", { action: "complete", summary: "PKCE shipped" })).details;
@@ -423,6 +424,211 @@ test("parallel swarm calls open only one panel server and workers do not re-open
     const done = (await coord.callTool("swarm", { action: "complete", summary: "done" })).details;
     assert.equal(done.ok, true);
     assert.equal(done.cleanup.panelStopped, true);
+  } finally {
+    if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = prevRoot;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tool_call write/glob enforcement, track_status + PASS coordinator wake, and stall monitor", async () => {
+  const prevRoot = process.env.T3_SWARM_ROOT;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-t3-swarm-policy-monitor-"));
+  process.env.T3_SWARM_ROOT = root;
+
+  let seq = 1;
+  const mcpCalls = [];
+  const invoke = async (name, args) => {
+    mcpCalls.push({ name, args });
+    if (name === "delegate_task") {
+      const id = seq++;
+      return { taskId: `tsk_${id}`, childThreadId: `thr_m${id}`, link: `[m${id}](t3://thread/thr_m${id})` };
+    }
+    if (name === "t3_thread_send") {
+      return { taskId: `tsk_wake_${seq++}`, threadId: args.threadId };
+    }
+    return { ok: true };
+  };
+
+  try {
+    const coord = createMockPiHarness({ threadId: "thr_coord_pm", invoke, cwd: "/repo" });
+    const titled = (await coord.callTool("swarm", { action: "title", title: "Policy & Monitor" })).details;
+    const swarmId = titled.swarm_id;
+
+    // 1. Spawn two shared-checkout workers with disjoint owned_globs + a narrator + a monitor
+    const wA = (
+      await coord.callTool("swarm", {
+        action: "add",
+        name: "auth",
+        workspace: "inherit",
+        owned_globs: ["src/auth/**"],
+        brief: "Update auth",
+      })
+    ).details.spawned[0];
+    const wB = (
+      await coord.callTool("swarm", {
+        action: "add",
+        name: "ui",
+        workspace: "inherit",
+        owned_globs: ["src/ui/**"],
+        brief: "Update UI",
+      })
+    ).details.spawned[0];
+    const nar = (
+      await coord.callTool("swarm", { action: "add", name: "narrator", role: "narrator", brief: "Render view" })
+    ).details.spawned[0];
+    const mon = (
+      await coord.callTool("swarm", { action: "add", name: "watcher", role: "monitor", brief: "Watch stalls" })
+    ).details.spawned[0];
+
+    const auth = createMockPiHarness({ threadId: wA.threadId, invoke, cwd: "/repo" });
+    const ui = createMockPiHarness({ threadId: wB.threadId, invoke, cwd: "/repo" });
+    const narrator = createMockPiHarness({ threadId: nar.threadId, invoke, cwd: "/repo" });
+    const watcher = createMockPiHarness({ threadId: mon.threadId, invoke, cwd: "/repo" });
+
+    // Shared-checkout owned_globs enforcement
+    const crossEdit = await ui.emit("tool_call", { toolName: "edit", input: { path: "/repo/src/auth/login.ts" } });
+    assert.equal(crossEdit?.block, true);
+    assert.match(crossEdit.reason, /owned by @auth/);
+
+    const outsideEdit = await ui.emit("tool_call", { toolName: "write", input: { path: "/repo/README.md" } });
+    assert.equal(outsideEdit?.block, true);
+    assert.match(outsideEdit.reason, /outside @ui's owned_globs/);
+
+    const allowedEdit = await ui.emit("tool_call", { toolName: "edit", input: { path: "/repo/src/ui/App.tsx" } });
+    assert.equal(allowedEdit?.block, undefined);
+
+    // Narrator: allow inside swarmDir, block outside & bash
+    const narBad = await narrator.emit("tool_call", { toolName: "write", input: { path: "/repo/src/x.ts" } });
+    assert.equal(narBad?.block, true);
+    const narBash = await narrator.emit("tool_call", { toolName: "bash", input: { command: "ls" } });
+    assert.equal(narBash?.block, true);
+    const narOk = await narrator.emit("tool_call", {
+      toolName: "write",
+      input: { path: path.join(root, swarmId, "view.html") },
+    });
+    assert.equal(narOk?.block, undefined);
+
+    // Monitor: block both write & bash
+    const monBash = await watcher.emit("tool_call", { toolName: "bash", input: { command: "ls" } });
+    assert.equal(monBash?.block, true);
+
+    // 2. Track status + auto-spawn verifier + FAIL reopens track + reuse verifier + PASS wakes waiting coordinator
+    const authDone = (await auth.callTool("post_message", { body: "[done] Auth updated." })).details;
+    assert.equal(authDone.auto_verifier.status, "spawned");
+    assert.equal(authDone.auto_verifier.name, "verifier");
+    const verifier = createMockPiHarness({ threadId: authDone.auto_verifier.threadId, invoke, cwd: "/repo" });
+
+    // Verifier is read-only for writes (blocked) but allowed to run bash tests
+    const verWrite = await verifier.emit("tool_call", { toolName: "edit", input: { path: "/repo/src/auth/login.ts" } });
+    assert.equal(verWrite?.block, true);
+    const verLspWrite = await verifier.emit("tool_call", {
+      toolName: "lsp_fix",
+      input: { path: "/repo/src/auth/login.ts", write: true },
+    });
+    assert.equal(verLspWrite?.block, true);
+    const verBash = await verifier.emit("tool_call", { toolName: "bash", input: { command: "npm test" } });
+    assert.equal(verBash?.block, undefined);
+
+    // Verifier posts FAIL to @auth -> reopens @auth trackStatus to "open"!
+    await auth.emit("agent_end");
+    await verifier.callTool("post_message", { body: "FAIL @auth src/auth/login.ts:12 missing nonce check" });
+    let st = (await coord.callTool("swarm", { action: "status" })).details;
+    assert.ok(st.open_workers.includes("auth"));
+    assert.equal(st.has_fresh_verifier_pass, false);
+
+    // Verifier sleeps; @auth fixes and posts [done], @ui posts [done] -> reuses existing @verifier (status: woken)!
+    await verifier.emit("agent_end");
+    const authDone2 = (await auth.callTool("post_message", { body: "[done] Fixed nonce check." })).details;
+    assert.equal(authDone2.auto_verifier.status, "woken");
+    assert.equal(authDone2.auto_verifier.name, "verifier");
+    await auth.emit("agent_end");
+
+    await ui.callTool("post_message", { body: "[done] UI updated." });
+    await ui.emit("agent_end");
+
+    // Coordinator parks waiting
+    const coordWait1 = (await coord.callTool("swarm_wait", { mentions_only: true })).details;
+    assert.equal(coordWait1.status, "waiting");
+
+    // Verifier posts PASS WITHOUT even mentioning @coordinator -> coordinator wakes immediately via t3_thread_send!
+    const passRes = (await verifier.callTool("post_message", { body: "PASS all checks green." })).details;
+    assert.equal(passRes.has_fresh_verifier_pass, true);
+    assert.equal(passRes.ready_to_complete, true);
+    assert.ok(
+      passRes.wakes.some((w) => w.name === "coordinator" && w.status === "woken"),
+      "coordinator must wake immediately on all-done + PASS",
+    );
+    assert.ok(mcpCalls.some((c) => c.name === "t3_thread_send" && c.args.threadId === "thr_coord_pm"));
+
+    // Coordinator calling swarm_wait now returns immediately with ready_to_complete instead of parking!
+    const coordWait2 = (await coord.callTool("swarm_wait", { mentions_only: true })).details;
+    assert.equal(coordWait2.status, "ready_to_complete");
+
+    // 3. Background stall monitor: detects unanswered mention -> pings worker once -> escalates to coordinator; and nudges PASS completion
+    const localCoordWakes = [];
+    const monWake = createWakeController({
+      t3Bridge: {
+        getCurrentThreadId: () => "thr_coord_pm",
+        isAvailable: () => true,
+        sendThread: async (tid, message, opts) => invoke("t3_thread_send", { threadId: tid, message, ...opts }),
+      },
+      onCoordinatorWake: async (msg) => localCoordWakes.push(msg),
+    });
+    const monitor = startStallMonitor({
+      getSwarmId: () => swarmId,
+      wakeController: monWake,
+      intervalMs: 0,
+      stallTimeoutMs: 1000,
+    });
+    try {
+      await verifier.emit("agent_end");
+      await coord.emit("agent_end");
+
+      // Tick when all done + PASS and idle > stallTimeoutMs -> nudges @coordinator locally via onCoordinatorWake
+      const futureNow = Date.now() + 5000;
+      const tick1 = await monitor.runTick(futureNow);
+      assert.equal(tick1.action, "nudged");
+      assert.match(tick1.post.text, /@coordinator \[stall\].*complete/);
+      assert.equal(localCoordWakes.length, 1);
+
+      // Reopen @auth with an unanswered mention from @ui, sleep both, and verify escalation
+      await ui.callTool("post_message", { body: "@auth please confirm token format" });
+      await auth.emit("agent_end");
+      await ui.emit("agent_end");
+      // Make auth open again via FAIL from verifier
+      await verifier.callTool("post_message", { body: "FAIL @auth re-check token format" });
+      await verifier.emit("agent_end");
+      await auth.emit("agent_end");
+
+      const tick2 = await monitor.runTick(Date.now() + 10_000);
+      assert.equal(tick2.action, "nudged");
+      assert.match(tick2.post.text, /^@auth \[stall\]/);
+      assert.ok(tick2.wakes.some((w) => w.name === "auth" && w.status === "woken"));
+
+      // If @auth still doesn't answer and goes back to waiting, next tick escalates to @coordinator!
+      await auth.emit("agent_end");
+      await coord.emit("agent_end");
+      const tick3 = await monitor.runTick(Date.now() + 20_000);
+      assert.equal(tick3.action, "nudged");
+      assert.match(tick3.post.text, /^@coordinator \[stall\] @auth has not answered/);
+    } finally {
+      monitor.stop();
+    }
+
+    assert.equal(hasFreshVerifierPass([{ seq: 1, agent: "verifier", text: "PASS" }], {}), true);
+    assert.equal(
+      hasFreshVerifierPass(
+        [
+          { seq: 1, agent: "verifier", text: "PASS" },
+          { seq: 2, agent: "auth", text: "[fixed] extra change" },
+        ],
+        {},
+      ),
+      false,
+    );
+
+    await coord.callTool("swarm", { action: "complete", summary: "all verified" });
   } finally {
     if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
     else process.env.T3_SWARM_ROOT = prevRoot;

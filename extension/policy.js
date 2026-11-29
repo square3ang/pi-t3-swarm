@@ -1,5 +1,7 @@
 // Role, ownership, and concurrency policy guards (adapted from opencode-swarm/src/policy.ts).
 
+import path from "node:path";
+
 export const DEFAULT_MAX_WORKERS = 6;
 export const DEFAULT_MAX_SHARDS_PER_ADD = 8;
 export const MAX_AUTO_VERIFIER_SPAWNS = 3;
@@ -7,6 +9,219 @@ export const POST_RATE_LIMIT_PER_MINUTE = 60;
 
 const VALID_ROLES = new Set(["worker", "verifier", "monitor", "narrator"]);
 const VALID_WORKSPACES = new Set(["inherit", "share", "branch"]);
+
+const WRITE_TOOLS = new Set([
+  "edit",
+  "write",
+  "patch",
+  "apply_patch",
+  "multiedit",
+  "multi_edit",
+  "delete",
+  "delete_file",
+  "write_file",
+  "write_to_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+]);
+
+const SHELL_TOOLS = new Set(["shell", "bash", "cmd", "powershell", "exec", "run_command"]);
+
+const READ_ONLY_TOOL_NAMES = new Set([
+  "read",
+  "read_file",
+  "list",
+  "list_files",
+  "glob",
+  "grep",
+  "search",
+  "find",
+  "view",
+  "get",
+  "show",
+  "webfetch",
+  "fetch",
+  "fetch_content",
+  "web_search",
+  "source_check",
+  "get_search_content",
+  "status",
+  "lsp_diagnostics",
+  "read_board",
+  "post_message",
+  "swarm",
+  "swarm_wait",
+  "tool_search",
+]);
+
+const WRITE_TOOL_HINT =
+  /(write|edit|patch|apply|replace|create_file|delete|remove|rename|move|mkdir|touch|upload|save)/;
+
+function isWriteTool(toolName, input) {
+  const name = String(toolName || "").trim().toLowerCase();
+  if (!name || READ_ONLY_TOOL_NAMES.has(name)) return false;
+  if (name === "lsp_fix") return Boolean(input && input.write === true);
+  if (WRITE_TOOLS.has(name)) return true;
+  return WRITE_TOOL_HINT.test(name);
+}
+
+function isShellTool(toolName) {
+  const name = String(toolName || "").trim().toLowerCase();
+  return SHELL_TOOLS.has(name);
+}
+
+function normalizePosix(p) {
+  return String(p || "").replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function globToRegExp(glob) {
+  const g = normalizePosix(glob).trim();
+  let re = "^";
+  for (let i = 0; i < g.length; i++) {
+    const ch = g[i];
+    if (ch === "*") {
+      if (g[i + 1] === "*") {
+        if (g[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 2;
+        } else {
+          re += ".*";
+          i += 1;
+        }
+      } else {
+        re += "[^/]*";
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else if ("\\.[]{}()+-^$|".includes(ch)) {
+      re += `\\${ch}`;
+    } else {
+      re += ch;
+    }
+  }
+  re += "$";
+  return new RegExp(re);
+}
+
+export function pathMatchesGlob(filePath, globPattern, cwd = "") {
+  const pat = normalizePosix(globPattern).trim();
+  if (!pat) return false;
+  let candidate = normalizePosix(filePath).trim();
+  if (!candidate) return false;
+  if (cwd && path.isAbsolute(filePath) && !path.isAbsolute(pat)) {
+    const rel = path.relative(cwd, filePath);
+    if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+      candidate = normalizePosix(rel);
+    }
+  }
+  return globToRegExp(pat).test(candidate);
+}
+
+function extractTargetPaths(input) {
+  if (!input || typeof input !== "object") return [];
+  const out = [];
+  for (const key of ["path", "Path", "file", "file_path", "filePath", "target_file", "TargetFile", "destination", "to"]) {
+    const v = input[key];
+    if (typeof v === "string" && v.trim()) out.push(v.trim());
+  }
+  if (Array.isArray(input.paths)) {
+    for (const v of input.paths) {
+      if (typeof v === "string" && v.trim()) out.push(v.trim());
+    }
+  }
+  return out;
+}
+
+function isInsideDir(targetPath, dir, cwd) {
+  if (!dir || !targetPath) return false;
+  const absTarget = path.resolve(cwd || process.cwd(), targetPath);
+  const absDir = path.resolve(dir);
+  return absTarget === absDir || absTarget.startsWith(absDir + path.sep);
+}
+
+export function evaluateToolCallPolicy({ state, member, toolName, input, cwd = "", swarmDir = "" }) {
+  if (!state || !member || state.status !== "running") return { block: false };
+
+  const writeCapable = isWriteTool(toolName, input);
+  const shellCapable = isShellTool(toolName);
+  if (!writeCapable && !shellCapable) return { block: false };
+
+  if (member.state === "killed") {
+    return {
+      block: true,
+      reason: `[SWARM] @${member.name} is killed and cannot run '${toolName}'.`,
+    };
+  }
+
+  if (member.role === "verifier") {
+    if (writeCapable) {
+      return {
+        block: true,
+        reason: `[SWARM] Blocked '${toolName}': @${member.name} (verifier) is read-only and cannot edit workspace files.`,
+      };
+    }
+    return { block: false };
+  }
+
+  if (member.role === "monitor") {
+    return {
+      block: true,
+      reason: `[SWARM] Blocked '${toolName}': @${member.name} (monitor) is read-only and cannot modify files or run shell commands.`,
+    };
+  }
+
+  if (member.role === "narrator") {
+    if (shellCapable) {
+      return {
+        block: true,
+        reason: `[SWARM] Blocked '${toolName}': @${member.name} (narrator) cannot run shell commands.`,
+      };
+    }
+    const targets = extractTargetPaths(input);
+    const allInSwarmDir = targets.length > 0 && targets.every((t) => isInsideDir(t, swarmDir, cwd));
+    if (!allInSwarmDir) {
+      return {
+        block: true,
+        reason: `[SWARM] Blocked '${toolName}': @${member.name} (narrator) may only write overview files inside the swarm directory.`,
+      };
+    }
+    return { block: false };
+  }
+
+  if (member.role === "worker" && member.isolation === "shared" && writeCapable) {
+    const targets = extractTargetPaths(input);
+    for (const target of targets) {
+      if (isInsideDir(target, swarmDir, cwd)) continue;
+
+      // 1. Block writes to paths claimed by another live shared-checkout worker.
+      for (const peer of Object.values(state.roster)) {
+        if (peer.name === member.name || peer.state === "killed" || peer.role !== "worker") continue;
+        if (peer.isolation === "worktree") continue;
+        for (const glob of peer.ownedGlobs || []) {
+          if (pathMatchesGlob(target, glob, cwd)) {
+            return {
+              block: true,
+              reason: `[SWARM] Blocked '${toolName}' on "${target}": path is owned by @${peer.name} (glob "${glob}"). Coordinate via post_message instead.`,
+            };
+          }
+        }
+      }
+
+      // 2. If this worker declared owned_globs, enforce staying within them.
+      if (Array.isArray(member.ownedGlobs) && member.ownedGlobs.length > 0) {
+        const withinOwn = member.ownedGlobs.some((g) => pathMatchesGlob(target, g, cwd));
+        if (!withinOwn) {
+          return {
+            block: true,
+            reason: `[SWARM] Blocked '${toolName}' on "${target}": outside @${member.name}'s owned_globs (${member.ownedGlobs.join(", ")}). Claim it with swarm{action:"claim"} first.`,
+          };
+        }
+      }
+    }
+  }
+
+  return { block: false };
+}
 
 export function validateAddRequest({ state, caller, role = "worker", workspace = "inherit", count = 1, maxWorkers = DEFAULT_MAX_WORKERS, maxShards = DEFAULT_MAX_SHARDS_PER_ADD }) {
   if (!VALID_ROLES.has(role)) {

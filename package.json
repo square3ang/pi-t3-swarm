@@ -1,6 +1,6 @@
 {
   "name": "pi-t3-swarm",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "AGY/opencode-swarm multi-agent Pi extension + live swarm_board panel on T3 Code orchestration",
   "type": "module",
   "license": "MIT",

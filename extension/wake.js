@@ -15,7 +15,11 @@ export function resolveWakeTargets(state, post) {
   for (const m of Object.values(state.roster)) {
     if (m.name === sender) continue;
     if (m.state === "killed") continue;
-    if (m.role === "coordinator") continue; // Coordinator wakes via T3 child completion, never spam chat.
+    // Coordinator wakes only on direct @coordinator mention (or explicit completion/monitor wake), never @all spam.
+    if (m.role === "coordinator") {
+      if (directSet.has("coordinator")) targets.push(m);
+      continue;
+    }
 
     const eff = effectiveChannels(m.role, m.channels, m.name);
     const seesChannel = postChan === MAIN || eff.includes(ALL) || eff.includes(postChan);
@@ -43,19 +47,10 @@ export function checkPendingWakePosts(swarmId, member, sinceSeq, mentionsOnly = 
   return entries.filter((e) => !e.control && e.agent !== member.name);
 }
 
-export function createWakeController({ t3Bridge }) {
-  async function wakeMember(swarmId, member, triggerPost) {
-    if (member.state === "killed" || member.role === "coordinator") {
-      return { name: member.name, status: "skipped", reason: member.role === "coordinator" ? "coordinator_auto" : "killed" };
-    }
-
-    // T3 Code rule: every independent review or re-check is a NEW delegate_task, never t3_thread_send.
-    if (member.role === "verifier") {
-      return {
-        name: member.name,
-        status: "needs_fresh_verifier",
-        reason: "T3 Code requires fresh delegate_task for independent reviews/re-checks; spawn a new verifier via swarm{action:'add', role:'verifier'}.",
-      };
+export function createWakeController({ t3Bridge, onCoordinatorWake } = {}) {
+  async function wakeMember(swarmId, member, triggerPost, { extraNote = "" } = {}) {
+    if (member.state === "killed") {
+      return { name: member.name, status: "skipped", reason: "killed" };
     }
 
     if (member.state === "working") {
@@ -63,12 +58,16 @@ export function createWakeController({ t3Bridge }) {
     }
 
     const effectiveWakeSeq = Math.max(Number(member.lastReadSeq) || 0, Number(member.lastWakeSeq) || 0);
-    if (effectiveWakeSeq >= triggerPost.seq) {
+    if (triggerPost && effectiveWakeSeq >= triggerPost.seq) {
       return { name: member.name, status: "already_delivered", seq: effectiveWakeSeq };
     }
 
-    if (!member.threadId) {
-      return { name: member.name, status: "no_thread", reason: "missing childThreadId" };
+    const isLocalCoordinator =
+      member.role === "coordinator" &&
+      typeof onCoordinatorWake === "function" &&
+      (!member.threadId || !t3Bridge?.getCurrentThreadId?.() || member.threadId === t3Bridge.getCurrentThreadId());
+    if (!isLocalCoordinator && (!member.threadId || !t3Bridge?.isAvailable?.())) {
+      return { name: member.name, status: "no_thread", reason: "missing threadId or T3 bridge unavailable" };
     }
 
     // Channel-isolated unread feed (no cross-channel leaks).
@@ -78,33 +77,46 @@ export function createWakeController({ t3Bridge }) {
       tail: 25,
       advanceCursor: false,
     });
-    if (posts.length === 0) {
+    if (posts.length === 0 && !extraNote) {
       return { name: member.name, status: "no_visible_posts" };
     }
 
-    const lastSeq = posts[posts.length - 1].seq;
+    const lastSeq = posts.length > 0 ? posts[posts.length - 1].seq : triggerPost?.seq || effectiveWakeSeq;
     const feed = posts
       .map((p) => `[#${p.seq} #${channelOf(p)}] @${p.agent}:\n${p.text}`)
       .join("\n\n");
 
     const promptText = [
       `[SWARM BOARD WAKE-UP for @${member.name} — Swarm ${swarmId}]`,
-      `New board traffic:`,
-      feed,
+      ...(feed ? [`New board traffic:`, feed] : []),
+      ...(extraNote ? [``, extraNote] : []),
       ``,
-      `Act on your assignment and report via \`post_message\`, then call \`swarm_wait\` when idle.`,
+      member.role === "coordinator"
+        ? `Review the board via \`read_board\`, coordinate next steps, or call \`swarm{action:"complete"}\` once verified PASS.`
+        : `Act on your assignment and report via \`post_message\`, then call \`swarm_wait\` when idle.`,
     ].join("\n");
 
     updateMember(swarmId, member.name, { state: "working", lastError: "" });
     try {
-      const sent = await t3Bridge.sendThread(member.threadId, promptText, { mode: "auto" });
+      let sent = {};
+      if (isLocalCoordinator) {
+        await onCoordinatorWake(promptText);
+      } else {
+        sent = await t3Bridge.sendThread(member.threadId, promptText, { mode: "auto" });
+      }
       updateMember(swarmId, member.name, {
         state: "working",
-        ...(sent.taskId ? { taskId: sent.taskId } : {}),
+        ...(sent?.taskId ? { taskId: sent.taskId } : {}),
         lastWakeSeq: lastSeq,
       });
-      advanceReadCursor(swarmId, member.name, lastSeq);
-      return { name: member.name, status: "woken", threadId: member.threadId, taskId: sent.taskId, throughSeq: lastSeq };
+      if (lastSeq > 0) advanceReadCursor(swarmId, member.name, lastSeq);
+      return {
+        name: member.name,
+        status: "woken",
+        threadId: member.threadId,
+        taskId: sent?.taskId || "",
+        throughSeq: lastSeq,
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // Roll back to waiting so the member is not stuck in `working` and coordinator can deliver.

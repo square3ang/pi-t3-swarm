@@ -12,6 +12,7 @@ import {
   DEFAULT_MAX_WORKERS,
   MAX_AUTO_VERIFIER_SPAWNS,
   POST_RATE_LIMIT_PER_MINUTE,
+  evaluateToolCallPolicy,
   findGlobConflicts,
   resolveT3Isolation,
   resolveT3Role,
@@ -19,6 +20,12 @@ import {
   validateKillRequest,
   validatePostPermission,
 } from "./policy.js";
+import {
+  DEFAULT_MONITOR_INTERVAL_MS,
+  DEFAULT_STALL_TIMEOUT_MS,
+  evaluateSwarmProgress,
+  startStallMonitor,
+} from "./monitor.js";
 import { COORDINATOR_PROTOCOL, buildMemberOpeningPrompt } from "./prompts.js";
 import {
   addMember,
@@ -32,6 +39,7 @@ import {
   findMemberByThreadId,
   getSwarm,
   manageChannel,
+  readBoardEntries,
   readPosts,
   recordActivity,
   setSwarmStatus,
@@ -164,7 +172,13 @@ async function ensureLivePanel(swarmId, t3Bridge, { openPreview = true, forcePre
   return { port, url, reused, previewOpened, ...(previewError ? { previewError } : {}) };
 }
 
-export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel = true, autoSpawnVerifier = true } = {}) {
+export function createT3SwarmExtension({
+  t3Bridge = createT3Bridge(),
+  autoPanel = true,
+  autoSpawnVerifier = true,
+  monitorIntervalMs = Number(process.env.T3_SWARM_MONITOR_INTERVAL_MS) || DEFAULT_MONITOR_INTERVAL_MS,
+  stallTimeoutMs = Number(process.env.T3_SWARM_STALL_TIMEOUT_MS) || DEFAULT_STALL_TIMEOUT_MS,
+} = {}) {
   return function t3SwarmExtension(pi) {
     let coordinatorModeRequested = false;
     let activeSwarmId = "";
@@ -173,6 +187,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
     let disablePanel = !autoPanel;
     let enableAutoVerifier = autoSpawnVerifier;
     const postTimestamps = new Map();
+    let monitorHandle = null;
 
     function buildCoverageNudge(state) {
       const unassigned = computeUnassignedUnits(state);
@@ -192,23 +207,9 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
       if (!/\[done\]/i.test(String(triggerPost.text || ""))) return null;
 
       const verifiers = Object.values(state.roster).filter((m) => m.role === "verifier");
-      const activeVerifier = verifiers.find((v) => v.state === "working");
-      if (activeVerifier) {
-        return { status: "in_progress", verifier: activeVerifier.name };
-      }
-      if (verifiers.length >= MAX_AUTO_VERIFIER_SPAWNS) {
-        return { status: "cap_reached", max: MAX_AUTO_VERIFIER_SPAWNS };
-      }
-      if (!t3Bridge.isAvailable()) {
-        return { status: "unavailable", reason: "T3 bridge unavailable" };
-      }
-
-      // Always spawn a fresh verifier delegate (T3 rule: independent review is a new delegate_task).
-      let idx = verifiers.length + 1;
-      let verifierName = idx === 1 ? "verifier" : `verifier-${idx}`;
-      while (state.roster[verifierName]) {
-        idx += 1;
-        verifierName = `verifier-${idx}`;
+      const liveVerifier = verifiers.find((v) => v.state !== "killed");
+      if (liveVerifier && liveVerifier.state === "working") {
+        return { status: "in_progress", verifier: liveVerifier.name };
       }
 
       const doneWorkers = Object.values(state.roster)
@@ -219,6 +220,39 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
         `Active/completed worker tracks: ${doneWorkers.join(", ") || `@${author.name}`}.`,
         `Read the board via \`read_board\`, inspect diffs/branches and run concrete checks. Post FAIL with file:line to the owning @worker if issues remain, or PASS to @coordinator once all ready tracks pass.`,
       ].join("\n");
+
+      // Reuse an existing waiting verifier by waking it via t3_thread_send (matching opencode-swarm).
+      if (liveVerifier) {
+        const { entry: briefPost, state: freshState } = appendPost(swarmId, {
+          from: "coordinator",
+          channel: "main",
+          text: `@${liveVerifier.name} ${brief}`,
+          kind: "brief",
+        });
+        const freshVerifier = freshState.roster[liveVerifier.name];
+        const wake = await wakeController.wakeMember(swarmId, freshVerifier, briefPost);
+        return {
+          status: wake.status === "woken" ? "woken" : wake.status,
+          name: liveVerifier.name,
+          threadId: liveVerifier.threadId,
+          brief_seq: briefPost.seq,
+          wake,
+        };
+      }
+
+      if (verifiers.length >= MAX_AUTO_VERIFIER_SPAWNS) {
+        return { status: "cap_reached", max: MAX_AUTO_VERIFIER_SPAWNS };
+      }
+      if (!t3Bridge.isAvailable()) {
+        return { status: "unavailable", reason: "T3 bridge unavailable" };
+      }
+
+      let idx = verifiers.length + 1;
+      let verifierName = idx === 1 ? "verifier" : `verifier-${idx}`;
+      while (state.roster[verifierName]) {
+        idx += 1;
+        verifierName = `verifier-${idx}`;
+      }
 
       try {
         const openingPrompt = buildMemberOpeningPrompt({
@@ -297,9 +331,27 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
       return { threadId: tid, swarmId: "", state: null, member: null };
     }
 
+    function ensureMonitorRunning() {
+      if (monitorHandle) return;
+      monitorHandle = startStallMonitor({
+        getSwarmId: () => activeSwarmId,
+        wakeController,
+        intervalMs: monitorIntervalMs,
+        stallTimeoutMs,
+        maxWorkers: DEFAULT_MAX_WORKERS,
+      });
+    }
+
+    function stopMonitor() {
+      if (!monitorHandle) return;
+      monitorHandle.stop();
+      monitorHandle = null;
+    }
+
     function ensureCoordinatorSwarm(ctx, { title, goal } = {}) {
       const resolved = resolveContext(ctx);
       if (resolved.state && resolved.member) {
+        if (resolved.member.role === "coordinator") ensureMonitorRunning();
         return resolved;
       }
       const tid = resolved.threadId;
@@ -309,6 +361,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
         coordinatorThreadId: tid,
       });
       activeSwarmId = state.swarmId;
+      ensureMonitorRunning();
       return { threadId: tid, swarmId: state.swarmId, state, member: state.roster.coordinator };
     }
 
@@ -355,7 +408,15 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
       );
     }
 
-    const wakeController = createWakeController({ t3Bridge });
+    const wakeController = createWakeController({
+      t3Bridge,
+      onCoordinatorWake:
+        typeof pi.sendUserMessage === "function"
+          ? async (promptText) => {
+              pi.sendUserMessage(promptText);
+            }
+          : undefined,
+    });
 
     // --- Tool 1: swarm ---
     pi.registerTool({
@@ -474,11 +535,14 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
             const { swarmId, state } = resolveContext(ctx);
             if (!state) return toolJson({ ok: true, swarm: null, message: "No active swarm in this thread." });
             const stall = computeStallReport(state);
+            const entries = readBoardEntries(swarmId);
+            const progress = evaluateSwarmProgress(state, entries);
             const members = Object.values(state.roster).map((m) => ({
               name: m.name,
               role: m.role,
               owner: m.owner,
               state: m.state,
+              trackStatus: m.trackStatus || (m.role === "worker" ? "open" : "done"),
               isolation: m.isolation,
               model: m.model || "inherit",
               threadId: m.threadId,
@@ -496,7 +560,10 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
               goal: state.goal,
               status: state.status,
               head: state.nextSeq - 1,
-              unassigned_units: computeUnassignedUnits(state),
+              open_workers: progress.openWorkers.map((w) => w.name),
+              has_fresh_verifier_pass: progress.hasPass,
+              ready_to_complete: progress.allTracksDoneAndPassed,
+              unassigned_units: progress.unassignedUnits,
               stalled: stall.stalled,
               members,
             });
@@ -720,6 +787,7 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
             const cleaned = shouldCleanup
               ? cleanupSwarm(swarmId)
               : { removed: false, panelStopped: stopPanelProcess(swarmDirOf(swarmId)) };
+            stopMonitor();
             panelOpenedForSwarm.delete(swarmId);
             panelOpeningBySwarm.delete(swarmId);
             activeSwarmId = "";
@@ -778,6 +846,23 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
           });
           const wakeResults = await wakeController.notifyAfterPost(swarmId, freshState, entry);
           const autoVerifier = await maybeAutoSpawnVerifier(swarmId, freshState, entry, caller);
+
+          // If all worker tracks are done and verified PASS, wake a waiting @coordinator immediately.
+          const latestState = getSwarm(swarmId);
+          const entries = readBoardEntries(swarmId);
+          const progress = evaluateSwarmProgress(latestState, entries);
+          const coordAlreadyWoken = wakeResults.some((w) => w.name === "coordinator" && w.status === "woken");
+          if (
+            progress.allTracksDoneAndPassed &&
+            !coordAlreadyWoken &&
+            latestState.roster.coordinator?.state === "waiting"
+          ) {
+            const coordWake = await wakeController.wakeMember(swarmId, latestState.roster.coordinator, entry, {
+              extraNote: `All worker tracks are done and verified PASS. Call swarm{action:"complete"} when ready.`,
+            });
+            wakeResults.push(coordWake);
+          }
+
           syncStatusBar(ctx);
           return toolJson({
             ok: true,
@@ -787,6 +872,8 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
             channel_mentions: entry.channel_mentions,
             all: entry.all,
             wakes: wakeResults,
+            has_fresh_verifier_pass: progress.hasPass,
+            ...(progress.allTracksDoneAndPassed ? { ready_to_complete: true } : {}),
             ...(autoVerifier ? { auto_verifier: autoVerifier } : {}),
           });
         } catch (err) {
@@ -879,6 +966,20 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
           });
         }
 
+        // Never park @coordinator when all worker tracks are already done and verified PASS.
+        if (member.role === "coordinator") {
+          const entries = readBoardEntries(swarmId);
+          const progress = evaluateSwarmProgress(state, entries);
+          if (progress.allTracksDoneAndPassed) {
+            return toolJson({
+              ok: true,
+              status: "ready_to_complete",
+              has_fresh_verifier_pass: true,
+              next: "All worker tracks are done and verified PASS. Post [done] summary and call swarm{action:'complete'} now.",
+            });
+          }
+        }
+
         const head = state.nextSeq - 1;
         updateMember(swarmId, member.name, {
           state: "waiting",
@@ -938,9 +1039,17 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
       },
     });
 
-    // --- Lifecycle Hooks (live activity, error/quota tracking, auto-waiting) ---
+    // --- Lifecycle Hooks (live activity, write/glob guards, error/quota tracking, auto-waiting) ---
     pi.on("session_start", async (_event, ctx) => {
+      const { state, member } = resolveContext(ctx);
+      if (state && state.status === "running" && member?.role === "coordinator") {
+        ensureMonitorRunning();
+      }
       syncStatusBar(ctx);
+    });
+
+    pi.on("session_shutdown", async () => {
+      stopMonitor();
     });
 
     pi.on("agent_start", async (_event, ctx) => {
@@ -982,8 +1091,22 @@ export function createT3SwarmExtension({ t3Bridge = createT3Bridge(), autoPanel 
 
     pi.on("tool_call", async (event, ctx) => {
       const { swarmId, state, member } = resolveContext(ctx);
-      if (!state || !member || member.state === "killed") return;
-      const activity = summarizeToolActivity(event?.toolName || event?.name, event?.input || event?.args);
+      if (!state || !member) return;
+      const toolName = event?.toolName || event?.name;
+      const input = event?.input || event?.args;
+      const verdict = evaluateToolCallPolicy({
+        state,
+        member,
+        toolName,
+        input,
+        cwd: ctx?.cwd || process.cwd(),
+        swarmDir: swarmDirOf(swarmId),
+      });
+      if (verdict.block) {
+        return { block: true, reason: verdict.reason };
+      }
+      if (member.state === "killed") return;
+      const activity = summarizeToolActivity(toolName, input);
       if (activity) {
         recordActivity(swarmId, member.name, { activity, activityKind: "tool", stepsDelta: 1 });
       }

@@ -21,7 +21,7 @@ export const COORDINATOR_PROTOCOL = [
   "If `add` rejects on the cap or shard limit, regroup the units; do not retry blindly.",
   "When a plan exists, `add` assigns units and reports `unassigned_units` (plus `[coverage]` nudges); use `plan` for any task with more than 2 units.",
   "## Finish",
-  "Call `swarm_wait` (or end your turn cleanly) after spawning workers — never poll in a loop. Completed workers are verified incrementally as they finish (auto-verifier spawns a fresh `@verifier` when workers post `[done]`; every independent review/re-check is a fresh `swarm{action:\"add\", role:\"verifier\"}`). Land worktree branches and run verification BEFORE calling `swarm{action:\"kill\"}` or `swarm{action:\"complete\"}`. Once `@verifier` confirms `PASS`, post `[done] <summary>` (no `@`) and call `swarm{action:\"complete\"}` immediately.",
+  "Call `swarm_wait` (or end your turn cleanly) after spawning workers — never poll in a loop. Completed workers are verified incrementally as they finish (auto-verifier spawns or wakes `@verifier` when workers post `[done]`; mentioning `@verifier` also wakes an existing waiting verifier). Land worktree branches and run verification BEFORE calling `swarm{action:\"kill\"}` or `swarm{action:\"complete\"}`. Once `@verifier` confirms `PASS`, post `[done] <summary>` (no `@`) and call `swarm{action:\"complete\"}` immediately.",
 ].join("\n");
 
 export function buildMemberOpeningPrompt({
@@ -48,13 +48,14 @@ export function buildMemberOpeningPrompt({
     `## Swarm Tools & Rules`,
     `- You have native swarm tools loaded in this session: \`read_board\`, \`post_message\`, \`swarm_wait\`, \`swarm\`.`,
     `- First call \`read_board\` if you need prior board context.`,
-    `- Calling \`post_message\` automatically wakes waiting \`@mentioned\` peers (except independent verifiers, which @coordinator spawns fresh).`,
+    `- Calling \`post_message\` automatically wakes waiting \`@mentioned\` peers (including \`@verifier\` and \`@coordinator\`).`,
   ];
 
   if (role === "verifier") {
     lines.push(
-      `- You are read-only. Never edit workspace files.`,
+      `- You are read-only (file edits/writes are blocked by the extension). Never edit workspace files.`,
       `- Inspect diffs/branches, run concrete verification commands, and report via \`post_message\`: send concrete \`FAIL\` findings with \`file:line\` to the owning \`@worker\` or \`PASS\` to \`@coordinator\`.`,
+      `- For incremental verification (some workers \`[done]\` while others are still running), verify completed tracks now and post \`FAIL\` or incremental \`OK\`; reserve final \`PASS\` until all worker tracks are complete.`,
       `- Do not spawn subagents. Keep posts short and cite earlier posts by \`#seq\`.`,
       `- After posting your report, call \`swarm_wait\` and end your turn.`,
     );
