@@ -140,7 +140,7 @@ When completion wakeups resume you:
    - Always spawn a **fresh** `delegate_task` (`role: "review"`, `isolation: "shared"`, optionally a different model/provider) with the author's branch/diff scope and acceptance criteria.
    - Register it as e.g. `review-1`; once its findings are posted to the board, mark it `killed` and wake the persistent implementer via `t3_thread_send` to address non-trivial findings (or fix 1–2 trivial nits yourself during landing).
 4. **Swarm Panel updates & inline snapshot**:
-   - The live side panel started in Phase 0 auto-refreshes every 1.5s from `state.json`/`board.jsonl`, supports worker/kind filtering and stall alerts, and lets the user post steering notes as `@user` (check `$BOARD read` on wakeups so user posts are picked up and routed).
+   - The live side panel started in Phase 0 serves the authentic `swarm_board` UI (Overview + Board + Members + Graph/Hive + Replay + GIF Export + Raw) and auto-refreshes every 1.5s from `/api/swarm`. Workers can include `Screenshot: /abs/path.png | caption` lines in board posts to populate the Overview progress reel.
    - For a static inline snapshot in chat (or when `preview_open` is unavailable): run `$PANEL render <swarmId> --out /tmp/swarm-<swarmId>.html`, inspect with `html_preview({ path })`, then show inline with `html_render({ path, title, height: contentHeight })`.
 5. **Stall detection (optional monitor)**:
    - Small swarms (1–2 workers): run `$BOARD stalled <swarmId>` on wakeups.

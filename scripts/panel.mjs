@@ -1,15 +1,44 @@
 #!/usr/bin/env node
-// Swarm Panel server (live T3 preview side panel) + static inline HTML renderer (`html_render`).
-// Zero external dependencies; strictly binds loopback 127.0.0.1 and escapes all dynamic output.
+// Swarm Panel server (authentic opencode-swarm / Antigravity `swarm_board` UI)
+// + static inline HTML renderer (`html_render`).
+// Zero external dependencies; strictly binds loopback 127.0.0.1.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { postToBoard, readSwarmSnapshot, stopPanelProcess, swarmDirOf } from "./board.mjs";
+import { readSwarmSnapshot, stopPanelProcess, swarmDirOf } from "./board.mjs";
+import { mentionsOf } from "./channels.mjs";
 
-const MAX_POST_BYTES = 32 * 1024;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ASSETS_DIR = path.resolve(__dirname, "..", "assets", "swarm_board");
+
+const STATIC_MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+const FRAME_EXT = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+const VIEW_MAX_BYTES = 64 * 1024;
+const RAW_TAIL_BYTES = 64 * 1024;
+const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_POSTED_FRAMES = 24;
+const DEFAULT_URL_HOSTS = ["docs.google.com"];
+const SHOT_RE = /^\s*(?:[-*]\s*)?screenshot:\s*`?(\/[^\s`|]+\.(?:png|jpe?g|webp|gif))`?\s*(?:\|\s*(.+?))?\s*$/gim;
 
 export function escapeHtml(value) {
   return String(value ?? "")
@@ -160,382 +189,419 @@ export function renderStaticPanelHtml(snapshot, { tail = 14 } = {}) {
 `;
 }
 
-// Live side-panel HTML served by `panel.mjs serve` for T3 Code's `preview_open`.
-function livePanelHtml(swarmId) {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Swarm Panel — ${escapeHtml(swarmId)}</title>
-<style>
-  :root {
-    --bg: #0f1115; --card: #161922; --sub: #1e2330; --border: #2a3142;
-    --fg: #e7ebf3; --muted: #8b95a7; --info: #3b82f6; --ok: #22c55e;
-    --warn: #eab308; --err: #ef4444; --accent: #818cf8;
+function readOptionalFile(filePath, maxBytes) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return { size: -1, mtime: 0, text: null, tooLarge: false };
+    if (st.size > maxBytes) return { size: st.size, mtime: st.mtimeMs, text: null, tooLarge: true };
+    return { size: st.size, mtime: st.mtimeMs, text: fs.readFileSync(filePath, "utf8"), tooLarge: false };
+  } catch {
+    return { size: -1, mtime: 0, text: null, tooLarge: false };
   }
-  @media (prefers-color-scheme: light) {
-    :root {
-      --bg: #f6f7f9; --card: #ffffff; --sub: #eef1f5; --border: #d9dfe9;
-      --fg: #141821; --muted: #5c6678; --info: #2563eb; --ok: #16a34a;
-      --warn: #ca8a04; --err: #dc2626; --accent: #4f46e5;
-    }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 system-ui, -apple-system, sans-serif; }
-  .shell { max-width: 980px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-  h1 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
-  .dot.err { background: var(--err); }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
-  .muted { color: var(--muted); }
-  .pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .pill { padding: 2px 8px; border-radius: 999px; background: var(--sub); border: 1px solid var(--border); font-size: 11px; font-weight: 600; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
-  .banner { display: none; background: color-mix(in srgb, var(--warn) 15%, var(--card)); border: 1px solid var(--warn); border-radius: 10px; padding: 10px 12px; font-weight: 500; }
-  .banner.show { display: block; }
-  .label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 6px; }
-  .roster { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
-  .member { cursor: pointer; transition: border-color .15s; display: flex; flex-direction: column; gap: 4px; }
-  .member:hover, .member.active { border-color: var(--accent); }
-  .row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-  .badge { padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; text-transform: uppercase; }
-  .st-working { background: var(--info); color: #fff; }
-  .st-waiting { background: var(--ok); color: #fff; }
-  .st-stopped { background: var(--warn); color: #111; }
-  .st-killed { background: var(--sub); color: var(--muted); text-decoration: line-through; }
-  .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-  button.chip { background: var(--sub); color: var(--fg); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-size: 11px; cursor: pointer; }
-  button.chip.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
-  .feed { display: flex; flex-direction: column; gap: 8px; max-height: 460px; overflow-y: auto; padding-right: 4px; }
-  .post { background: var(--sub); border-radius: 8px; padding: 8px 10px; }
-  .post-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 4px; }
-  .kind { font-size: 10px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted); }
-  .post-body { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .mention { color: var(--accent); font-weight: 600; }
-  form.composer { display: flex; gap: 8px; align-items: flex-end; }
-  textarea { flex: 1; min-height: 44px; max-height: 140px; resize: vertical; background: var(--sub); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 8px; font: inherit; }
-  button.send { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
-  button.send:disabled { opacity: 0.5; cursor: not-allowed; }
-  .note { margin-top: 6px; font-size: 11px; color: var(--muted); min-height: 16px; }
-</style>
-</head>
-<body>
-<div class="shell">
-  <header>
-    <h1><span id="dot" class="dot"></span><span id="title">Swarm Panel</span><span id="sid" class="mono muted"></span></h1>
-    <div class="pills" id="counts"></div>
-  </header>
-  <div id="stall" class="banner"></div>
-  <div class="card"><div class="label">Goal</div><div id="goal" class="muted">Loading...</div></div>
-  <div>
-    <div class="label">Roster <span class="muted">(click worker to filter board)</span></div>
-    <div id="roster" class="roster"></div>
-  </div>
-  <div class="card">
-    <div class="row" style="margin-bottom:6px">
-      <div class="label" style="margin:0">Shared Message Board</div>
-      <span id="sync" class="mono muted"></span>
-    </div>
-    <div class="filters" id="filters"></div>
-    <div id="feed" class="feed"></div>
-  </div>
-  <div class="card">
-    <div class="label">Post to Board as @user</div>
-    <form id="composer" class="composer">
-      <textarea id="body" placeholder="Post steering note or @worker mention (Ctrl+Enter to send)..."></textarea>
-      <button id="sendBtn" class="send" type="submit">Post</button>
-    </form>
-    <div id="postNote" class="note"></div>
-  </div>
-</div>
-<script>
-const state = { filterKind: "all", filterMember: null, lastSeq: 0, snapshot: null };
-const el = (id) => document.getElementById(id);
-
-function ageStr(iso) {
-  const s = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
-  if (s < 60) return s + "s";
-  const m = Math.floor(s / 60);
-  return m < 60 ? m + "m" : Math.floor(m / 60) + "h" + (m % 60) + "m";
 }
 
-function appendBodyWithMentions(parent, text) {
-  const re = /(^|[\\s([{"'])@([a-z0-9][a-z0-9_-]{0,23})(?![a-z0-9_-]|\\.[a-z0-9])/gi;
-  let last = 0, m;
-  while ((m = re.exec(text)) !== null) {
-    const start = m.index + m[1].length;
-    if (start > last) parent.appendChild(document.createTextNode(text.slice(last, start)));
-    const span = document.createElement("span");
-    span.className = "mention";
-    span.textContent = "@" + m[2];
-    parent.appendChild(span);
-    last = start + 1 + m[2].length;
+function readTail(filePath, maxBytes) {
+  try {
+    const text = fs.readFileSync(filePath, "utf8");
+    if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+    const cut = text.slice(text.length - maxBytes);
+    const nl = cut.indexOf("\n");
+    return nl >= 0 ? cut.slice(nl + 1) : cut;
+  } catch {
+    return "";
   }
-  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
 }
 
-function render(snap) {
-  state.snapshot = snap;
-  const s = snap.state;
-  const members = Object.values(s.roster || {});
-  el("title").textContent = s.title || s.swarmId;
-  el("sid").textContent = s.swarmId;
-  el("goal").textContent = s.goal || "";
-  el("sync").textContent = "updated " + new Date().toLocaleTimeString();
-
-  const counts = { working: 0, waiting: 0, stopped: 0, killed: 0 };
-  for (const m of members) if (counts[m.state] !== undefined) counts[m.state]++;
-  const countsEl = el("counts");
-  countsEl.replaceChildren();
-  for (const [k, v] of [["working", counts.working], ["waiting", counts.waiting], ["killed", counts.killed], ["posts", snap.entries.length]]) {
-    const p = document.createElement("span");
-    p.className = "pill";
-    p.textContent = k + " " + v;
-    countsEl.appendChild(p);
-  }
-
-  const stall = el("stall");
-  if (snap.stalled && snap.stalled.stalled) {
-    stall.classList.add("show");
-    stall.textContent = snap.stalled.allWaitingStalled
-      ? "STALLED: all active workers are waiting/stopped (" + ageStr(s.updatedAt) + ")"
-      : "STALLED: " + snap.stalled.workingStalled.map((w) => "@" + w.name).join(", ") + " idle";
-  } else {
-    stall.classList.remove("show");
-  }
-
-  const rosterEl = el("roster");
-  rosterEl.replaceChildren();
-  if (members.length === 0) {
-    const d = document.createElement("div");
-    d.className = "muted";
-    d.textContent = "No workers registered yet.";
-    rosterEl.appendChild(d);
-  } else {
-    for (const m of members) {
-      const card = document.createElement("div");
-      card.className = "card member" + (state.filterMember === m.name ? " active" : "");
-      card.onclick = () => {
-        state.filterMember = state.filterMember === m.name ? null : m.name;
-        render(state.snapshot);
-      };
-      const row = document.createElement("div");
-      row.className = "row";
-      const nm = document.createElement("strong");
-      nm.textContent = "@" + m.name;
-      const badge = document.createElement("span");
-      badge.className = "badge st-" + m.state;
-      badge.textContent = m.state;
-      row.append(nm, badge);
-      const m1 = document.createElement("div");
-      m1.className = "muted";
-      m1.style.fontSize = "11px";
-      m1.textContent = m.role + " · " + m.isolation + " · " + m.model + (m.owner !== "coordinator" ? " · helper of @" + m.owner : "");
-      const m2 = document.createElement("div");
-      m2.className = "mono muted";
-      m2.textContent = (m.branch || "no branch") + " · " + ageStr(m.updatedAt) + " ago";
-      card.append(row, m1, m2);
-      rosterEl.appendChild(card);
+function readViewFiles(dir) {
+  const jf = readOptionalFile(path.join(dir, "view.json"), VIEW_MAX_BYTES);
+  const hf = readOptionalFile(path.join(dir, "view.html"), VIEW_MAX_BYTES);
+  let json = null;
+  let jsonError = "";
+  if (jf.size >= 0) {
+    if (jf.tooLarge) jsonError = "too_large";
+    else {
+      try {
+        const parsed = JSON.parse(jf.text ?? "");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) json = parsed;
+        else jsonError = "invalid";
+      } catch {
+        jsonError = "invalid";
+      }
     }
   }
+  let htmlError = "";
+  if (hf.tooLarge) htmlError = "too_large";
+  else if (hf.size >= 0 && !(hf.text ?? "").trim()) htmlError = "empty";
 
-  const filtersEl = el("filters");
-  filtersEl.replaceChildren();
-  for (const k of ["all", "brief", "message", "handoff", "blocker", "decision"]) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "chip" + (state.filterKind === k ? " active" : "");
-    b.textContent = k;
-    b.onclick = () => { state.filterKind = k; render(state.snapshot); };
-    filtersEl.appendChild(b);
-  }
-  if (state.filterMember) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "chip active";
-    b.textContent = "@" + state.filterMember + " ×";
-    b.onclick = () => { state.filterMember = null; render(state.snapshot); };
-    filtersEl.appendChild(b);
-  }
+  return {
+    view: {
+      exists: jf.size >= 0 || hf.size >= 0,
+      dir,
+      source: "swarm",
+      json,
+      jsonMtime: jf.size < 0 ? 0 : jf.mtime,
+      jsonError,
+      html: htmlError ? null : hf.text,
+      htmlKey: hf.size < 0 ? "" : `${dir}|${hf.mtime}:${hf.size}`,
+      htmlMtime: hf.size < 0 ? 0 : hf.mtime,
+      htmlError,
+    },
+    rawView: jf.text ?? "",
+  };
+}
 
-  const feedEl = el("feed");
-  const atBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40;
-  const entries = (snap.entries || []).filter((e) => {
-    if (state.filterKind !== "all" && e.kind !== state.filterKind) return false;
-    if (state.filterMember) {
-      const target = state.filterMember;
-      return e.from === target || (e.mentions || []).includes(target) || (e.mentions || []).includes("all");
+function synthesizePlan(state, entries) {
+  const workers = Object.values(state.roster);
+  const byGroup = new Map();
+  const tasks = {};
+  for (const w of workers) {
+    const groupKey = w.role || "general";
+    if (!byGroup.has(groupKey)) byGroup.set(groupKey, []);
+    byGroup.get(groupKey).push(w.name);
+    const briefPost = entries.find(
+      (e) => e.kind === "brief" && (e.mentions || []).includes(w.name),
+    );
+    if (briefPost) {
+      const firstLine = String(briefPost.body || "")
+        .replace(new RegExp(`^@${w.name}\\b[\\s,:;-]*`, "i"), "")
+        .split("\n")[0]
+        .trim();
+      if (firstLine) tasks[w.name] = firstLine.slice(0, 120);
     }
-    return true;
+  }
+  const threads = [...byGroup.entries()].map(([role, names], i) => ({
+    id: `t${i}`,
+    title: role.charAt(0).toUpperCase() + role.slice(1),
+    goal: "",
+    tasks: names,
+  }));
+  return { goal: state.goal, threads, tasks };
+}
+
+function extractFrames(entries) {
+  const out = new Map();
+  for (const e of entries) {
+    if (e.from === "coordinator") continue;
+    for (const g of String(e.body || "").matchAll(SHOT_RE)) {
+      out.delete(g[1]);
+      out.set(g[1], { path: g[1], seq: Number(e.seq) || 0, caption: String(g[2] || "").slice(0, 80) });
+    }
+  }
+  return [...out.values()].slice(-MAX_POSTED_FRAMES);
+}
+
+// Build the exact `/api/swarm` payload consumed by `assets/swarm_board/app.js` and `hive.js`.
+export function buildSwarmApiPayload(swarmId, { stallMinutes = 10 } = {}) {
+  const snap = readSwarmSnapshot(swarmId, { stallMinutes });
+  const { dir, state, entries, stalled } = snap;
+  const rosterWorkers = Object.values(state.roster);
+  const names = ["coordinator", ...rosterWorkers.map((w) => w.name)];
+
+  const postStats = new Map();
+  const edgeMap = new Map();
+
+  const messages = entries.map((e) => {
+    const seq = Number(e.seq) || 0;
+    const agent = String(e.from || "coordinator");
+    const text = String(e.body || "");
+    const time = e.at || "";
+    const ts = Date.parse(time) || null;
+    const { mentions, all } = mentionsOf(text, names);
+
+    const cur = postStats.get(agent) || { posts: 0, lastPostSeq: 0, lastPostTime: "", lastPostTs: null };
+    postStats.set(agent, { posts: cur.posts + 1, lastPostSeq: seq, lastPostTime: time, lastPostTs: ts });
+
+    const targets = new Set(all ? names : mentions);
+    targets.delete(agent);
+    for (const to of targets) {
+      const key = `${agent}\0${to}`;
+      const edge = edgeMap.get(key) || { from: agent, to, count: 0, direct: 0, viaAll: 0 };
+      edge.count += 1;
+      if (mentions.includes(to)) edge.direct += 1;
+      else edge.viaAll += 1;
+      edgeMap.set(key, edge);
+    }
+
+    return {
+      seq,
+      channel: "main",
+      agent,
+      author: agent,
+      mentions,
+      all,
+      isAll: all,
+      text,
+      time,
+      ts,
+    };
   });
-  feedEl.replaceChildren();
-  if (entries.length === 0) {
-    const d = document.createElement("div");
-    d.className = "muted";
-    d.textContent = "No matching board posts.";
-    feedEl.appendChild(d);
-  } else {
-    for (const e of entries) {
-      const box = document.createElement("div");
-      box.className = "post";
-      const head = document.createElement("div");
-      head.className = "post-head";
-      const seq = document.createElement("span");
-      seq.className = "mono muted";
-      seq.textContent = "#" + e.seq;
-      const from = document.createElement("strong");
-      from.textContent = "@" + e.from;
-      const kind = document.createElement("span");
-      kind.className = "kind";
-      kind.textContent = e.kind;
-      const tm = document.createElement("span");
-      tm.className = "mono muted";
-      tm.style.marginLeft = "auto";
-      tm.textContent = (e.at || "").slice(11, 19);
-      head.append(seq, from, kind, tm);
-      const body = document.createElement("div");
-      body.className = "post-body";
-      appendBodyWithMentions(body, e.body || "");
-      box.append(head, body);
-      feedEl.appendChild(box);
+
+  const head = entries.length ? Number(entries[entries.length - 1].seq) || entries.length : 0;
+  const anyWorking = rosterWorkers.some((w) => w.state === "working");
+  const coordStats = postStats.get("coordinator") || { posts: 0, lastPostSeq: 0, lastPostTime: "", lastPostTs: null };
+
+  const members = [
+    {
+      name: "coordinator",
+      role: "coordinator",
+      status: anyWorking ? "waiting" : "working",
+      state: anyWorking ? "waiting" : "working",
+      killed: false,
+      conversation_id: state.coordinatorThreadId || "",
+      model: "",
+      workspace_mode: "inherit",
+      workspace: "",
+      steps: coordStats.posts,
+      activity: anyWorking ? "Coordinating active workers" : "",
+      activityKind: anyWorking ? "tool" : "",
+      unread: 0,
+      last_read_seq: head,
+      narrator: false,
+      roleWorker: false,
+      ...coordStats,
+    },
+    ...rosterWorkers.map((w) => {
+      const st = postStats.get(w.name) || { posts: 0, lastPostSeq: 0, lastPostTime: "", lastPostTs: null };
+      const status = w.state === "stopped" ? "waiting" : w.state;
+      return {
+        name: w.name,
+        role: w.role === "monitor" || w.role === "narrator" ? w.role : "worker",
+        addedBy: w.owner,
+        status,
+        state: w.state,
+        killed: w.state === "killed",
+        conversation_id: w.threadId || "",
+        model: w.model || "",
+        workspace_mode: w.isolation === "worktree" ? "share" : "inherit",
+        workspace: w.branch || "",
+        steps: st.posts,
+        activity: w.branch ? `${w.role} · ${w.branch}` : w.role,
+        activityKind: w.state === "working" ? "tool" : "",
+        unread: 0,
+        last_read_seq: head,
+        narrator: w.role === "narrator",
+        roleWorker: w.role === "monitor" || w.role === "narrator",
+        transcriptMtime: Date.parse(w.updatedAt) || 0,
+        ...st,
+      };
+    }),
+  ];
+
+  const { view, rawView } = readViewFiles(dir);
+  const pf = readOptionalFile(path.join(dir, "plan.json"), VIEW_MAX_BYTES);
+  let plan = null;
+  if (pf.size >= 0 && !pf.tooLarge) {
+    try {
+      const parsed = JSON.parse(pf.text ?? "");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) plan = parsed;
+    } catch {
+      // Ignore invalid plan.json; fall back to synthesized plan.
     }
   }
-  const latestSeq = entries.length ? entries[entries.length - 1].seq : 0;
-  if (atBottom || latestSeq > state.lastSeq) feedEl.scrollTop = feedEl.scrollHeight;
-  state.lastSeq = latestSeq;
+  if (!plan) plan = synthesizePlan(state, entries);
+
+  const systemAttention = stalled.workingStalled.map((w) => ({
+    id: `sys-${w.name}-stuck`,
+    kind: "stuck",
+    member: w.name,
+    conversation_id: w.threadId,
+    text: `${w.name}: no progress, and not waiting on the board`,
+    detail: "",
+    since: Date.now() - w.idleMs,
+  }));
+
+  const frames = extractFrames(entries);
+
+  const payload = {
+    conversationId: state.swarmId,
+    swarm: state.swarmId,
+    id: state.swarmId,
+    member: "coordinator",
+    title: state.title,
+    objective: state.goal,
+    head,
+    members,
+    messages,
+    edges: [...edgeMap.values()],
+    narrator: null,
+    narratorState: "absent",
+    view,
+    plan,
+    ...(frames.length ? { frames } : {}),
+    builtinOverview: true,
+    graphTab: true,
+    rawTab: true,
+    allowedFiles: {},
+    urlHosts: DEFAULT_URL_HOSTS,
+    systemAttention,
+    dir,
+    raw: {
+      members: JSON.stringify({ title: state.title, members: state.roster }, null, 2),
+      board: readTail(path.join(dir, "board.jsonl"), RAW_TAIL_BYTES),
+      view: rawView,
+    },
+  };
+
+  const etag = crypto.createHash("sha1").update(JSON.stringify(payload)).digest("hex").slice(0, 12);
+  return { ...payload, etag };
 }
 
-async function poll() {
-  try {
-    const res = await fetch("/api/state", { cache: "no-store" });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    el("dot").classList.remove("err");
-    render(await res.json());
-  } catch (err) {
-    el("dot").classList.add("err");
-    el("sync").textContent = "disconnected: " + err.message;
+function buildPreloadJs(swarmId) {
+  return `(() => {
+  const root = document.documentElement;
+  const applyTheme = () => {
+    const isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+    root.dataset.theme = isLight ? 'light' : 'dark';
+    root.style.colorScheme = isLight ? 'light' : 'dark';
+    if (isLight) {
+      root.style.setProperty('--background', '#f8f8f7');
+      root.style.setProperty('--foreground', '#0b0b0b');
+      root.style.setProperty('--secondary-foreground', '#52514e');
+      root.style.setProperty('--card', '#ffffff');
+      root.style.setProperty('--secondary', '#f1f1ef');
+      root.style.setProperty('--muted', '#f4f4f2');
+      root.style.setProperty('--border', '#e7e6e2');
+      root.style.setProperty('--card-border', '#e7e6e2');
+      root.style.setProperty('--primary', '#2a78d6');
+      root.style.setProperty('--muted-foreground', '#8a8984');
+      root.style.setProperty('--sw-success', '#0ca30c');
+      root.style.setProperty('--sw-warning', '#d99a0b');
+      root.style.setProperty('--sw-error', '#d03b3b');
+    } else {
+      root.style.setProperty('--background', '#141413');
+      root.style.setProperty('--foreground', '#ededec');
+      root.style.setProperty('--secondary-foreground', '#b5b4b0');
+      root.style.setProperty('--card', '#1d1d1c');
+      root.style.setProperty('--secondary', '#262625');
+      root.style.setProperty('--muted', '#1a1a19');
+      root.style.setProperty('--border', '#2f2f2d');
+      root.style.setProperty('--card-border', '#2f2f2d');
+      root.style.setProperty('--primary', '#4a90e2');
+      root.style.setProperty('--muted-foreground', '#8a8984');
+      root.style.setProperty('--sw-success', '#2cc28c');
+      root.style.setProperty('--sw-warning', '#f0b429');
+      root.style.setProperty('--sw-error', '#e05252');
+    }
+  };
+  applyTheme();
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', applyTheme);
   }
-}
-
-el("composer").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const body = el("body").value.trim();
-  if (!body) return;
-  el("sendBtn").disabled = true;
-  el("postNote").textContent = "Posting...";
-  try {
-    const res = await fetch("/api/post", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ body }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
-    el("body").value = "";
-    const wakes = (data.targets || []).filter((t) => t.action === "wake").map((t) => "@" + t.name);
-    el("postNote").textContent = wakes.length
-      ? "Posted #" + data.post.seq + " (waiting targets: " + wakes.join(", ") + " — coordinator/worker wakes via t3_thread_send)."
-      : "Posted #" + data.post.seq + " to board.";
-    await poll();
-  } catch (err) {
-    el("postNote").textContent = "Error: " + err.message;
-  } finally {
-    el("sendBtn").disabled = false;
-  }
-});
-
-el("body").addEventListener("keydown", (ev) => {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
-    ev.preventDefault();
-    el("composer").requestSubmit();
-  }
-});
-
-poll();
-setInterval(() => { if (document.visibilityState === "visible") poll(); }, 1500);
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") poll(); });
-</script>
-</body>
-</html>
+  window.sidecar = window.sidecar || {
+    conversationId: ${JSON.stringify(swarmId)},
+    ui: {
+      toggleConversation() {},
+      toggleAuxPane() {},
+    },
+  };
+})();
 `;
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let total = 0;
-    const chunks = [];
-    req.on("data", (chunk) => {
-      total += chunk.length;
-      if (total > MAX_POST_BYTES) {
-        reject(new Error("request body too large (max 32KB)"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
-      } catch {
-        reject(new Error("invalid JSON body"));
-      }
-    });
-    req.on("error", reject);
+function sendJson(res, status, data) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
   });
+  res.end(JSON.stringify(data));
 }
 
 export function createPanelServer(swarmId, { stallMinutes = 10 } = {}) {
   // Validate swarm exists immediately so bad swarmId fails fast.
   readSwarmSnapshot(swarmId, { stallMinutes });
-  const html = livePanelHtml(swarmId);
+  const preloadJs = buildPreloadJs(swarmId);
 
-  return http.createServer(async (req, res) => {
+  return http.createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
+
     if (req.method === "GET" && url.pathname === "/health") {
-      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       res.end("ok\n");
       return;
     }
-    if (req.method === "GET" && url.pathname === "/") {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      res.end(html);
+
+    if (req.method === "GET" && url.pathname === "/preload.js") {
+      res.writeHead(200, {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      });
+      res.end(preloadJs);
       return;
     }
-    if (req.method === "GET" && url.pathname === "/api/state") {
+
+    if (req.method === "GET" && url.pathname === "/api/swarm") {
       try {
-        const snap = readSwarmSnapshot(swarmId, { stallMinutes });
-        res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-        res.end(JSON.stringify({ state: snap.state, entries: snap.entries, stalled: snap.stalled }));
+        const payload = buildSwarmApiPayload(swarmId, { stallMinutes });
+        const reqEtag = url.searchParams.get("etag") || "";
+        if (reqEtag && reqEtag === payload.etag) {
+          return sendJson(res, 200, {
+            conversationId: payload.conversationId,
+            swarm: payload.swarm,
+            member: payload.member,
+            unchanged: true,
+            etag: payload.etag,
+          });
+        }
+        return sendJson(res, 200, payload);
       } catch (err) {
-        res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        return sendJson(res, 404, { swarm: null, error: err instanceof Error ? err.message : String(err) });
       }
-      return;
     }
-    if (req.method === "POST" && url.pathname === "/api/post") {
+
+    if (req.method === "GET" && url.pathname === "/api/frame") {
+      const target = url.searchParams.get("path") || "";
+      if (!target || !path.isAbsolute(target) || /[%\0\\]/.test(target) || target.split("/").some((s) => s === "." || s === "..")) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
       try {
-        const payload = await readJsonBody(req);
-        const body = typeof payload.body === "string" ? payload.body.trim() : "";
-        if (!body) {
-          res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ error: "body is required" }));
+        const payload = buildSwarmApiPayload(swarmId, { stallMinutes });
+        const listed = Array.isArray(payload.frames) && payload.frames.some((f) => f.path === target);
+        const mime = FRAME_EXT[path.extname(target).toLowerCase()];
+        if (!listed || !mime || !fs.existsSync(target)) {
+          res.writeHead(404);
+          res.end("not found");
           return;
         }
-        const kind = typeof payload.kind === "string" ? payload.kind : "message";
-        const { entry, targets } = postToBoard(swarmId, { from: "user", body, kind });
-        res.writeHead(201, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ post: entry, targets }));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const code = msg.includes("too large") ? 413 : 400;
-        res.writeHead(code, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: msg }));
+        const st = fs.statSync(target);
+        if (!st.isFile() || st.size > MAX_FRAME_BYTES) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": mime, "Cache-Control": "private, max-age=3600", "Referrer-Policy": "no-referrer" });
+        fs.createReadStream(target).pipe(res);
+      } catch {
+        res.writeHead(404);
+        res.end("not found");
       }
       return;
     }
-    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+
+    if (req.method === "GET") {
+      const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      const safeRel = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, "");
+      const filePath = path.join(ASSETS_DIR, safeRel);
+      if (filePath.startsWith(ASSETS_DIR + path.sep) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        const ext = path.extname(filePath).toLowerCase();
+        const mime =
+          safeRel === "narrator_bootstrap.js"
+            ? "text/plain; charset=utf-8"
+            : STATIC_MIME[ext] || "application/octet-stream";
+        res.writeHead(200, {
+          "Content-Type": mime,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+    }
+
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("not found\n");
   });
 }
@@ -569,7 +635,6 @@ function cmdServe(swarmId, flags) {
     throw new Error(`invalid --port "${flags["--port"]}"`);
   }
 
-  // Stop any stale panel already running for this swarm.
   stopPanelProcess(dir);
 
   const server = createPanelServer(swarmId, { stallMinutes });
@@ -585,14 +650,15 @@ function cmdServe(swarmId, flags) {
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
-  // Strictly loopback 127.0.0.1 so the panel is never exposed on LAN.
   server.listen(port, "127.0.0.1", () => {
     const addr = server.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
     fs.writeFileSync(pidPath, `${process.pid}\n`, "utf8");
     fs.writeFileSync(portPath, `${boundPort}\n`, "utf8");
     if (flags["--json"]) {
-      process.stdout.write(`${JSON.stringify({ swarmId, port: boundPort, url: `http://127.0.0.1:${boundPort}/`, pid: process.pid })}\n`);
+      process.stdout.write(
+        `${JSON.stringify({ swarmId, port: boundPort, url: `http://127.0.0.1:${boundPort}/`, pid: process.pid })}\n`,
+      );
     } else {
       process.stdout.write(`PORT=${boundPort}\nURL=http://127.0.0.1:${boundPort}/\nPID=${process.pid}\n`);
     }
@@ -627,7 +693,7 @@ function main(argv = process.argv.slice(2)) {
   const { positional, flags } = parseFlags(argv);
   const [cmd, swarmId] = positional;
   if (!cmd || flags["--help"]) {
-    process.stdout.write(`t3-swarm panel CLI (live preview server + inline html_render snapshot)
+    process.stdout.write(`t3-swarm panel CLI (authentic swarm_board UI + inline html_render snapshot)
 
 Usage:
   panel.mjs serve <swarmId> [--port 0] [--minutes 10] [--json]

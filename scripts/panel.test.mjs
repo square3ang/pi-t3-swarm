@@ -10,6 +10,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BOARD = path.join(__dirname, "board.mjs");
 const PANEL = path.join(__dirname, "panel.mjs");
 
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+
 function makeRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "t3-swarm-panel-test-"));
 }
@@ -51,7 +56,7 @@ function startPanelProcess(root, swarmId) {
   });
 }
 
-test("panel serve serves live HTML + /api/state + /api/post and cleanup stops it cleanly", async () => {
+test("panel serve exposes authentic swarm_board assets, /api/swarm, /api/frame, and cleanup stops it", async () => {
   const root = makeRoot();
   let child;
   try {
@@ -72,45 +77,59 @@ test("panel serve serves live HTML + /api/state + /api/post and cleanup stops it
       "--brief",
       "Implement backend",
     ]);
+    const shotPath = path.join(root, "live-1", "ui.png");
+    fs.writeFileSync(shotPath, TINY_PNG);
+    runScript(BOARD, root, [
+      "post",
+      "live-1",
+      "--from",
+      "worker-1",
+      "--body",
+      `@coordinator Done\nScreenshot: ${shotPath} | Dashboard view`,
+    ]);
     runScript(BOARD, root, ["state", "live-1", "worker-1", "waiting", "--branch", "swarm/worker-1"]);
 
     const started = await startPanelProcess(root, "live-1");
     child = started.child;
     const base = started.info.url.replace(/\/$/, "");
 
-    // GET /
-    const pageRes = await fetch(`${base}/`);
-    assert.equal(pageRes.status, 200);
-    const pageHtml = await pageRes.text();
-    assert.match(pageHtml, /Swarm Panel — live-1/);
+    // Authentic swarm_board assets
+    for (const [p, re] of [
+      ["/", /swarm-board/],
+      ["/preload.js", /window\.sidecar/],
+      ["/app.js", /\/api\/swarm/],
+      ["/hive.js", /SwarmHive/],
+      ["/styles.css", /--background/],
+      ["/narrator_bootstrap.js", /narrator/],
+    ]) {
+      const r = await fetch(`${base}${p}`);
+      assert.equal(r.status, 200, `expected 200 for ${p}`);
+      assert.match(await r.text(), re);
+    }
 
-    // GET /api/state
-    const stateRes = await fetch(`${base}/api/state`);
+    // GET /api/swarm + etag
+    const stateRes = await fetch(`${base}/api/swarm`);
     assert.equal(stateRes.status, 200);
     const snap = await stateRes.json();
-    assert.equal(snap.state.swarmId, "live-1");
-    assert.equal(snap.state.roster["worker-1"].branch, "swarm/worker-1");
-    assert.equal(snap.entries.length, 2);
+    assert.equal(snap.swarm, "live-1");
+    assert.equal(snap.title, "Live Swarm");
+    assert.equal(snap.builtinOverview, true);
+    assert.equal(snap.graphTab, true);
+    assert.equal(snap.rawTab, true);
+    assert.equal(snap.plan.goal, "Build panel");
+    assert.equal(snap.members.length, 2);
+    assert.equal(snap.edges.length, 2);
+    assert.equal(snap.frames.length, 1);
 
-    // POST /api/post rejects empty body
-    const badRes = await fetch(`${base}/api/post`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ body: "   " }),
-    });
-    assert.equal(badRes.status, 400);
+    const sameRes = await fetch(`${base}/api/swarm?etag=${encodeURIComponent(snap.etag)}`);
+    assert.equal((await sameRes.json()).unchanged, true);
 
-    // POST /api/post appends safely and resolves @mention wakeup
-    const postRes = await fetch(`${base}/api/post`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ body: "@worker-1 please keep API backward compatible" }),
-    });
-    assert.equal(postRes.status, 201);
-    const posted = await postRes.json();
-    assert.equal(posted.post.from, "user");
-    assert.equal(posted.targets[0].name, "worker-1");
-    assert.equal(posted.targets[0].action, "wake");
+    // /api/frame allows listed screenshot and rejects arbitrary paths
+    const imgRes = await fetch(`${base}/api/frame?path=${encodeURIComponent(shotPath)}`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get("content-type"), "image/png");
+    const badImg = await fetch(`${base}/api/frame?path=${encodeURIComponent("/etc/passwd")}`);
+    assert.equal(badImg.status, 404);
 
     // board.mjs cleanup terminates the panel process automatically
     const exitPromise = new Promise((res) => child.once("exit", res));
@@ -155,11 +174,9 @@ test("panel render outputs T3 html_render-compliant HTML and escapes XSS", () =>
     runScript(PANEL, root, ["render", "xss-1", "--out", outFile]);
     const html = fs.readFileSync(outFile, "utf8");
 
-    // Escaped properly (zero raw script/img/b injection)
     assert.doesNotMatch(html, /<script>/i);
     assert.doesNotMatch(html, /<img /i);
     assert.match(html, /&lt;script&gt;alert\(&quot;t&quot;\)&lt;\/script&gt;/);
-    // Uses T3 theme vars and avoids forbidden vh / height: 100%
     assert.match(html, /var\(--card\)/);
     assert.doesNotMatch(html, /100vh|height:\s*100%/i);
   } finally {
