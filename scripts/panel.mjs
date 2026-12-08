@@ -203,13 +203,25 @@ function readOptionalFile(filePath, maxBytes) {
   }
 }
 
-function readTail(filePath, maxBytes) {
+export function readTail(filePath, maxBytes) {
   try {
-    const text = fs.readFileSync(filePath, "utf8");
-    if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-    const cut = text.slice(text.length - maxBytes);
-    const nl = cut.indexOf("\n");
-    return nl >= 0 ? cut.slice(nl + 1) : cut;
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0) return "";
+    const length = Math.min(st.size, maxBytes);
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(filePath, "r");
+    let read = 0;
+    try {
+      read = fs.readSync(fd, buf, 0, length, st.size - length);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const text = buf.subarray(0, read).toString("utf8");
+    if (length === st.size) return text;
+    const nl = text.indexOf("\n");
+    // Only newline is the final terminator: keep the oversized last line rather than return "".
+    if (nl < 0 || nl === text.length - 1) return text;
+    return text.slice(nl + 1);
   } catch {
     return "";
   }

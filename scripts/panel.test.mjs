@@ -214,3 +214,37 @@ test("concurrent panel serve --reuse spawns only one server and watchdog exits o
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("readTail reads only bounded trailing bytes and whole lines", async () => {
+  const { readTail } = await import("./panel.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-swarm-readtail-"));
+  try {
+    const f = path.join(dir, "board.jsonl");
+    fs.writeFileSync(f, "a\nb\n");
+    assert.equal(readTail(f, 1000), "a\nb\n");
+
+    const lines = Array.from({ length: 50 }, (_, i) => `{"seq":${i},"body":"line ${i}"}`);
+    fs.writeFileSync(f, lines.join("\n") + "\n");
+    const tail = readTail(f, 200);
+    assert.ok(Buffer.byteLength(tail, "utf8") <= 200);
+    assert.ok(tail.length > 0);
+    for (const l of tail.split("\n").filter(Boolean)) assert.ok(lines.includes(l), l);
+    assert.ok(tail.endsWith(`${lines[49]}\n`));
+
+    fs.writeFileSync(f, `{"body":"${"x".repeat(500)}"}\n`);
+    assert.ok(readTail(f, 100).length > 0);
+    fs.writeFileSync(f, `{"body":"${"x".repeat(500)}"}\r\n`);
+    assert.ok(readTail(f, 100).endsWith("\r\n"));
+
+    fs.writeFileSync(f, Array.from({ length: 40 }, (_, i) => `{"body":"안녕하세요 ${i}"}`).join("\n") + "\n");
+    const ko = readTail(f, 97);
+    assert.equal(typeof ko, "string");
+    assert.ok(ko.endsWith('"안녕하세요 39"}\n'));
+
+    assert.equal(readTail(path.join(dir, "missing.jsonl"), 100), "");
+    fs.writeFileSync(f, "");
+    assert.equal(readTail(f, 100), "");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

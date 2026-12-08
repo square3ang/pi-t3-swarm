@@ -15,7 +15,9 @@ export const DEFAULT_STALL_TIMEOUT_MS = 180_000;
 
 export function isVerifierAuthor(authorName, member) {
   const name = String(authorName || "").toLowerCase();
-  return member?.role === "verifier" || name === "verifier" || /^verifier-\d+$/i.test(name);
+  if (member) return member.role === "verifier";
+  // Legacy rows without a roster record: fall back to the name pattern.
+  return name === "verifier" || /^verifier-\d+$/i.test(name);
 }
 
 export function isPassAcknowledgementPost(body) {

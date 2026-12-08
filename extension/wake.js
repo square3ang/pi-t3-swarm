@@ -8,7 +8,11 @@ export function resolveWakeTargets(state, post) {
   const sender = String(post.agent || "").toLowerCase();
   const postChan = channelOf(post);
   const directSet = new Set((post.mentions || []).map((x) => String(x).toLowerCase()));
-  const chanMentions = new Set((post.channel_mentions || []).map((x) => String(x).toLowerCase()));
+  const chanMentions = new Set(
+    (post.channel_mentions || [])
+      .map((x) => String(x).toLowerCase())
+      .filter((c) => state.channels?.[c] && !state.channels[c].archived),
+  );
   const isAll = Boolean(post.all);
 
   const targets = [];

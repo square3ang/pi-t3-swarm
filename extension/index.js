@@ -27,6 +27,7 @@ import {
   startStallMonitor,
 } from "./monitor.js";
 import { COORDINATOR_PROTOCOL, buildMemberOpeningPrompt } from "./prompts.js";
+import { MAIN, channelMentions } from "../scripts/channels.mjs";
 import {
   addMember,
   advanceReadCursor,
@@ -837,20 +838,44 @@ export function createT3SwarmExtension({
         recent.push(now);
         postTimestamps.set(caller.name, recent);
 
+        let entry, freshState;
         try {
-          const { entry, state: freshState } = appendPost(swarmId, {
+          ({ entry, state: freshState } = appendPost(swarmId, {
             from: caller.name,
             channel: params?.channel || "main",
             text: params?.body,
             kind: params?.kind || "message",
-          });
-          const wakeResults = await wakeController.notifyAfterPost(swarmId, freshState, entry);
-          const autoVerifier = await maybeAutoSpawnVerifier(swarmId, freshState, entry, caller);
+          }));
+        } catch (err) {
+          // Failed post must not consume rate-limit budget.
+          if (recent[recent.length - 1] === now) recent.pop();
+          return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) }, { isError: true });
+        }
 
-          // If all worker tracks are done and verified PASS, wake a waiting @coordinator immediately.
+        // Post is committed: later failures become warnings, never ok:false (would invite duplicate retries).
+        const warnings = [];
+        const errMsg = (err) => (err instanceof Error ? err.message : String(err));
+        let wakeResults = [];
+        try {
+          wakeResults = await wakeController.notifyAfterPost(swarmId, freshState, entry);
+        } catch (err) {
+          warnings.push(`wake failed: ${errMsg(err)}`);
+        }
+        for (const w of wakeResults) {
+          if (w.status === "wake_failed") warnings.push(`wake @${w.name} failed: ${w.error}`);
+        }
+        let autoVerifier = null;
+        try {
+          autoVerifier = await maybeAutoSpawnVerifier(swarmId, freshState, entry, caller);
+        } catch (err) {
+          warnings.push(`auto-verifier spawn failed: ${errMsg(err)}`);
+        }
+
+        // If all worker tracks are done and verified PASS, wake a waiting @coordinator immediately.
+        let progress = { hasPass: false, allTracksDoneAndPassed: false };
+        try {
           const latestState = getSwarm(swarmId);
-          const entries = readBoardEntries(swarmId);
-          const progress = evaluateSwarmProgress(latestState, entries);
+          progress = evaluateSwarmProgress(latestState, readBoardEntries(swarmId));
           const coordAlreadyWoken = wakeResults.some((w) => w.name === "coordinator" && w.status === "woken");
           if (
             progress.allTracksDoneAndPassed &&
@@ -861,24 +886,37 @@ export function createT3SwarmExtension({
               extraNote: `All worker tracks are done and verified PASS. Call swarm{action:"complete"} when ready.`,
             });
             wakeResults.push(coordWake);
+            if (coordWake.status === "wake_failed") warnings.push(`wake @coordinator failed: ${coordWake.error}`);
           }
-
-          syncStatusBar(ctx);
-          return toolJson({
-            ok: true,
-            seq: entry.seq,
-            channel: entry.channel,
-            mentions: entry.mentions,
-            channel_mentions: entry.channel_mentions,
-            all: entry.all,
-            wakes: wakeResults,
-            has_fresh_verifier_pass: progress.hasPass,
-            ...(progress.allTracksDoneAndPassed ? { ready_to_complete: true } : {}),
-            ...(autoVerifier ? { auto_verifier: autoVerifier } : {}),
-          });
         } catch (err) {
-          return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) }, { isError: true });
+          warnings.push(`coordinator completion wake failed: ${errMsg(err)}`);
         }
+
+        const channels = freshState?.channels || {};
+        for (const ch of new Set(channelMentions(String(entry.text ?? params?.body ?? "")))) {
+          if (ch === MAIN) continue;
+          if (!channels[ch]) warnings.push(`@#${ch} addressed nobody (unknown channel)`);
+          else if (channels[ch].archived) warnings.push(`@#${ch} addressed nobody (archived channel)`);
+        }
+
+        try {
+          syncStatusBar(ctx);
+        } catch (err) {
+          warnings.push(`status bar sync failed: ${errMsg(err)}`);
+        }
+        return toolJson({
+          ok: true,
+          seq: entry.seq,
+          channel: entry.channel,
+          mentions: entry.mentions,
+          channel_mentions: entry.channel_mentions,
+          all: entry.all,
+          wakes: wakeResults,
+          has_fresh_verifier_pass: progress.hasPass,
+          ...(progress.allTracksDoneAndPassed ? { ready_to_complete: true } : {}),
+          ...(autoVerifier ? { auto_verifier: autoVerifier } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
+        });
       },
     });
 
@@ -903,12 +941,15 @@ export function createT3SwarmExtension({
         if (!state || !member) {
           return toolJson({ ok: false, error: "No active swarm in this thread." }, { isError: true });
         }
+        if (params?.tail !== undefined && params?.tail !== null && !(Number.isInteger(params.tail) && params.tail >= 1)) {
+          return toolJson({ ok: false, error: "tail must be a positive integer" }, { isError: true });
+        }
         const since = typeof params?.since === "number" ? params.since : 0;
         const { entries, head, totalMatching } = readPosts(swarmId, {
           viewerName: member.name,
           since,
           channel: params?.channel || "",
-          tail: typeof params?.tail === "number" ? params.tail : 50,
+          tail: Math.min(params?.tail ?? 50, 200),
           mentionsOnly: Boolean(params?.mentions_only),
           advanceCursor: true,
         });

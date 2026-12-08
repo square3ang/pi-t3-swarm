@@ -43,12 +43,19 @@ export function validateSwarmId(id) {
   return id;
 }
 
-export function validateMemberName(name) {
+export function validateMemberName(name, role) {
   const n = String(name || "").trim().toLowerCase();
   if (!n || !VALID_WORKER_NAME.test(n) || n === "all" || n === "coordinator" || n.startsWith("coordinator-")) {
     throw new Error(
       `invalid worker name "${name ?? ""}" (must be lowercase [a-z0-9][a-z0-9_-]{0,23}, not all/coordinator/coordinator-*)`,
     );
+  }
+  // Reserved role-shaped names: only that role may use them (verifier PASS / monitor trust keys off names in legacy rows).
+  if (role && role !== "verifier" && /^verifier(-\d+)?$/.test(n)) {
+    throw new Error(`invalid worker name "${n}": verifier/verifier-N is reserved for role verifier (got role ${role})`);
+  }
+  if (role && role !== "monitor" && /^monitor(-\d+)?$/.test(n)) {
+    throw new Error(`invalid worker name "${n}": monitor/monitor-N is reserved for role monitor (got role ${role})`);
   }
   return n;
 }
@@ -392,7 +399,7 @@ export function addMember(
   },
 ) {
   const dir = swarmDirOf(swarmId);
-  const validName = validateMemberName(name);
+  const validName = validateMemberName(name, role);
   const at = nowIso();
   const member = withDirLock(dir, () => {
     const state = readStateUnlocked(dir);
@@ -717,6 +724,7 @@ export function readPosts(swarmId, { viewerName = "coordinator", since = 0, chan
         ((e.mentions || []).includes(viewer.name) ||
           e.all ||
           (e.channel_mentions || []).some((c) => {
+            if (!state.channels?.[c] || state.channels[c].archived) return false;
             const eff = effectiveChannels(viewer.role, viewer.channels, viewer.name);
             return eff.includes(ALL) || eff.includes(c);
           })),
