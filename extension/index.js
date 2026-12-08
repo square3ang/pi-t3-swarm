@@ -215,11 +215,12 @@ export function createT3SwarmExtension({
 
       const doneWorkers = Object.values(state.roster)
         .filter((m) => m.role === "worker" && m.state !== "killed")
-        .map((m) => `@${m.name}`);
+        .map((m) => m.name);
       const brief = [
         `[verify] Verify completed work reported by @${author.name} in #${triggerPost.seq}.`,
-        `Active/completed worker tracks: ${doneWorkers.join(", ") || `@${author.name}`}.`,
-        `Read the board via \`read_board\`, inspect diffs/branches and run concrete checks. Post FAIL with file:line to the owning @worker if issues remain, or PASS to @coordinator once all ready tracks pass.`,
+        `Active/completed worker tracks: ${doneWorkers.join(", ") || author.name}.`,
+        // No @handles below: every @name in a brief wakes that member.
+        `Read the board via \`read_board\`, inspect diffs/branches and run concrete checks. Start each report with the verdict word: FAIL (with file:line, mentioning the owning worker) or PASS (mentioning the coordinator) once all ready tracks pass; incremental notes must not start with PASS/FAIL.`,
       ].join("\n");
 
       // Reuse an existing waiting verifier by waking it via t3_thread_send (matching opencode-swarm).

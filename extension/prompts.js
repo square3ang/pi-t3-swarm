@@ -54,8 +54,8 @@ export function buildMemberOpeningPrompt({
   if (role === "verifier") {
     lines.push(
       `- You are read-only (file edits/writes are blocked by the extension). Never edit workspace files.`,
-      `- Inspect diffs/branches, run concrete verification commands, and report via \`post_message\`: send concrete \`FAIL\` findings with \`file:line\` to the owning \`@worker\` or \`PASS\` to \`@coordinator\`.`,
-      `- For incremental verification (some workers \`[done]\` while others are still running), verify completed tracks now and post \`FAIL\` or incremental \`OK\`; reserve final \`PASS\` until all worker tracks are complete.`,
+      `- Inspect diffs/branches, run concrete verification commands, and report via \`post_message\`: send concrete \`FAIL\` findings with \`file:line\` to the owning \`@worker\` or \`PASS\` to \`@coordinator\`. The verdict word must come first (after any @mentions), e.g. \`@coordinator PASS ...\` or \`@worker FAIL ...\`; only that position counts.`,
+      `- For incremental verification (some workers \`[done]\` while others are still running), verify completed tracks now and post \`FAIL\` or incremental \`OK\` (never starting an incremental note with PASS); reserve final \`PASS\` until all worker tracks are complete.`,
       `- Do not spawn subagents. Keep posts short and cite earlier posts by \`#seq\`.`,
       `- After posting your report, call \`swarm_wait\` and end your turn.`,
     );

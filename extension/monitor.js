@@ -8,6 +8,7 @@ import {
   getSwarm,
   readBoardEntries,
   updateMonitorNudge,
+  verifierVerdict,
 } from "./store.js";
 
 export const DEFAULT_MONITOR_INTERVAL_MS = 30_000;
@@ -40,8 +41,9 @@ export function hasFreshVerifierPass(entries, roster = {}) {
     const text = String(post.text ?? post.body ?? "");
     const member = roster[author];
     if (isVerifierAuthor(author, member)) {
-      if (/\bFAIL\b/i.test(text)) return false;
-      if (/\bPASS\b/i.test(text)) return true;
+      const verdict = verifierVerdict(text);
+      if (verdict === "FAIL") return false;
+      if (verdict === "PASS") return true;
       continue;
     }
     if (author === "monitor" || author === "narrator") continue;

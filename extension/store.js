@@ -585,7 +585,7 @@ function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "mess
       }
       if (
         kind !== "brief" &&
-        ((authorMember.role === "verifier" && /\bFAIL\b/i.test(body)) ||
+        ((authorMember.role === "verifier" && verifierVerdict(body) === "FAIL") ||
           (authorMember.role === "coordinator" && /\[reopen(?:ed)?\]/i.test(body)))
       ) {
         for (const targetName of mentions) {
@@ -616,6 +616,12 @@ export function updateMonitorNudge(swarmId, seq, count) {
     writeJsonAtomic(path.join(dir, "state.json"), state);
     return state;
   });
+}
+
+// Verdict = first word after any leading @mentions, uppercase only, so "0 fail" / "final PASS pending" don't count.
+export function verifierVerdict(text) {
+  const m = /^\s*(?:@#?[a-z0-9][a-z0-9_-]*[\s,:]*)*(PASS|FAIL)\b/.exec(String(text || ""));
+  return m ? m[1] : null;
 }
 
 export function appendPost(swarmId, args) {

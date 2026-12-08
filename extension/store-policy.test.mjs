@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { addMember, appendPost, createSwarm, getSwarm, manageChannel, readBoardEntries, readPosts } from "./store.js";
+import { addMember, appendPost, createSwarm, getSwarm, manageChannel, readBoardEntries, readPosts, verifierVerdict } from "./store.js";
 import { hasFreshVerifierPass, isVerifierAuthor } from "./monitor.js";
 import { resolveWakeTargets } from "./wake.js";
 
@@ -57,4 +57,32 @@ test("@#channel mention stops matching after channel is archived", () =>
     assert.ok(!after.entries.some((e) => e.seq === entry.seq));
     const stored = readBoardEntries(swarmId).find((e) => e.seq === entry.seq);
     assert.ok(!resolveWakeTargets(getSwarm(swarmId), stored).some((m) => m.name === "bob"));
+  }));
+
+test("verifier verdict counts only as the leading uppercase word", () =>
+  withTempRoot(() => {
+    assert.equal(verifierVerdict("@coordinator PASS — all tracks verified"), "PASS");
+    assert.equal(verifierVerdict("FAIL @auth src/a.ts:12"), "FAIL");
+    assert.equal(verifierVerdict("@coordinator OK (incremental) ... final PASS pending"), null);
+    assert.equal(verifierVerdict("@coordinator OK 11/11 pass, 0 fail"), null);
+
+    const { swarmId } = createSwarm({ title: "Verdict" });
+    addMember(swarmId, { name: "auth", role: "worker", threadId: "t_auth" });
+    addMember(swarmId, { name: "verifier", role: "verifier", threadId: "t_ver" });
+    appendPost(swarmId, { from: "auth", text: "[done] auth" });
+
+    // Incremental note mentioning the worker with "0 fail" must not reopen its track or count as PASS.
+    appendPost(swarmId, { from: "verifier", text: "@coordinator OK @auth checked: 11/11 pass, 0 fail. final PASS pending" });
+    let state = getSwarm(swarmId);
+    assert.equal(state.roster.auth.trackStatus, "done");
+    assert.equal(hasFreshVerifierPass(readBoardEntries(swarmId), state.roster), false);
+
+    appendPost(swarmId, { from: "verifier", text: "@coordinator PASS all green" });
+    state = getSwarm(swarmId);
+    assert.equal(hasFreshVerifierPass(readBoardEntries(swarmId), state.roster), true);
+
+    appendPost(swarmId, { from: "verifier", text: "@auth FAIL src/a.ts:3 regression" });
+    state = getSwarm(swarmId);
+    assert.equal(state.roster.auth.trackStatus, "open");
+    assert.equal(hasFreshVerifierPass(readBoardEntries(swarmId), state.roster), false);
   }));
