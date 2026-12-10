@@ -4,7 +4,7 @@ An AGY / [opencode-swarm](https://github.com/aankekek/opencode-swarm)-style mult
 
 ## Architecture (1:1 with `opencode-swarm`, zero npm dependencies)
 
-- **Native Pi Extension (`extension/index.js`)**: registers 4 first-class Pi tools (`swarm`, `post_message`, `read_board`, `swarm_wait`), the `/swarm` slash command, and lifecycle hooks (`tool_call`, `message_end`, `agent_start`, `agent_end`, `before_agent_start`).
+- **Native Pi Extension (`extension/index.js`)**: registers 4 first-class Pi tools (`swarm`, `post_message`, `read_board`, `swarm_wait`; the three board tools are `deferred` and activated only while the session is a swarm member or coordinator, so other sessions skip their declarations), the `/swarm` slash command, and lifecycle hooks (`tool_call`, `message_end`, `agent_start`, `agent_end`, `before_agent_start`).
 - **Automatic `@mention` / `@all` / `@#channel` wakeups (`extension/wake.js`)**: calling `post_message` automatically wakes waiting peers via T3 Code's `t3_thread_send` (`T3_MCP_URL` HTTP MCP or `acp-mcp-call`) with channel-isolated unread feeds — no manual CLI wakeups needed. Independent `verifier` reviews always require a fresh `swarm{action:"add", role:"verifier"}` per T3 Code's review-separation rule.
 - **Live activity, cursors, channels & plan (`extension/store.js`, `extension/policy.js`)**:
   - Directory-locked atomic store outside git (`/tmp/t3-swarm/<swarmId>/`) with O(1) `T3CODE_THREAD_ID` → member resolution so coordinator and every delegated Pi worker automatically know their own identity.

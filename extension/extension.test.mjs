@@ -9,6 +9,7 @@ import { createT3SwarmExtension } from "./index.js";
 import { hasFreshVerifierPass, startStallMonitor } from "./monitor.js";
 import { createT3Bridge, invokeT3Mcp } from "./t3-bridge.js";
 import { createWakeController } from "./wake.js";
+import { buildMemberOpeningPrompt } from "./prompts.js";
 import { buildSwarmApiPayload } from "../scripts/panel.mjs";
 
 function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false, cwd = "/repo", monitorIntervalMs = 0 }) {
@@ -18,10 +19,16 @@ function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false
   const statuses = new Map();
   const notifications = [];
   const sentUserMessages = [];
+  let activeTools = [];
 
   const pi = {
     registerTool(def) {
       tools.set(def.name, def);
+      if (!def.exposure || def.exposure === "direct") activeTools.push(def.name);
+    },
+    getActiveTools: () => [...activeTools],
+    setActiveTools(names) {
+      activeTools = [...names];
     },
     registerCommand(name, def) {
       commands.set(name, def);
@@ -67,6 +74,7 @@ function createMockPiHarness({ threadId = "thr_coord", invoke, autoPanel = false
     statuses,
     notifications,
     sentUserMessages,
+    activeTools: () => [...activeTools].sort(),
     async callTool(name, params) {
       const def = tools.get(name);
       assert.ok(def, `tool "${name}" should be registered`);
@@ -262,6 +270,36 @@ test("Pi extension full AGY/opencode-swarm lifecycle: plan, sharded add, auto-wa
     if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
     else process.env.T3_SWARM_ROOT = prevRoot;
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("board tools stay deferred outside a swarm and activate for coordinators and fresh workers", async () => {
+  const prevRoot = process.env.T3_SWARM_ROOT;
+  process.env.T3_SWARM_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "pi-t3-swarm-board-"));
+  const invoke = async (name) =>
+    name === "delegate_task" ? { taskId: "tsk_1", childThreadId: "thr_w1", link: "w1" } : { ok: true };
+  const all = ["post_message", "read_board", "swarm", "swarm_wait"];
+  try {
+    const coord = createMockPiHarness({ threadId: "thr_coord", invoke });
+    for (const name of ["post_message", "read_board", "swarm_wait"]) {
+      assert.equal(coord.tools.get(name).exposure, "deferred");
+    }
+    await coord.emit("before_agent_start", { prompt: "hello" });
+    assert.deepEqual(coord.activeTools(), ["swarm"]);
+
+    await coord.callTool("swarm", { action: "title", title: "T", goal: "G" });
+    assert.deepEqual(coord.activeTools(), all);
+
+    // Worker whose roster entry is not written yet: the opening prompt alone activates the tools.
+    const worker = createMockPiHarness({ threadId: "thr_unknown", invoke });
+    const opening = buildMemberOpeningPrompt({ swarmId: "sw_x", name: "dev-1", role: "worker", owner: "coordinator", brief: "b", workspaceMode: "inherit" });
+    await worker.emit("before_agent_start", { prompt: opening });
+    assert.deepEqual(worker.activeTools(), all);
+    await worker.emit("before_agent_start", { prompt: "unrelated" });
+    assert.deepEqual(worker.activeTools(), ["swarm"]);
+  } finally {
+    if (prevRoot === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = prevRoot;
   }
 });
 

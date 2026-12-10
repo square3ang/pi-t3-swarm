@@ -311,6 +311,22 @@ export function createT3SwarmExtension({
       }
     }
 
+    // Board tools are deferred so sessions without a swarm skip their declarations;
+    // members get them activated. Older Pi ignores `exposure` and keeps them always on.
+    const BOARD_TOOLS = ["post_message", "read_board", "swarm_wait"];
+    const MEMBER_OPENING_RE = /^You are @\S+ \(role: \w+, owner: @\S+\) in Swarm `[^`]+`\./m;
+    function syncBoardTools(active) {
+      if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+      const current = pi.getActiveTools();
+      const next = active
+        ? [...current, ...BOARD_TOOLS.filter((name) => !current.includes(name))]
+        : current.filter((name) => !BOARD_TOOLS.includes(name));
+      if (next.length !== current.length) pi.setActiveTools(next);
+    }
+    function inSwarm(state, member) {
+      return Boolean(state && state.status === "running" && member) || coordinatorModeRequested;
+    }
+
     function currentThreadId(ctx) {
       return t3Bridge.getCurrentThreadId() || ctx?.sessionManager?.getSessionId?.() || "local-coordinator";
     }
@@ -352,6 +368,7 @@ export function createT3SwarmExtension({
 
     function ensureCoordinatorSwarm(ctx, { title, goal } = {}) {
       const resolved = resolveContext(ctx);
+      syncBoardTools(true);
       if (resolved.state && resolved.member) {
         if (resolved.member.role === "coordinator") ensureMonitorRunning();
         return resolved;
@@ -809,6 +826,7 @@ export function createT3SwarmExtension({
     pi.registerTool({
       name: "post_message",
       label: "Post Board Message",
+      exposure: "deferred",
       description:
         "Post a message to the shared swarm board and automatically wake any waiting @mentioned, @all, or @#channel members via T3 Code.",
       promptSnippet:
@@ -925,6 +943,7 @@ export function createT3SwarmExtension({
     pi.registerTool({
       name: "read_board",
       label: "Read Swarm Board",
+      exposure: "deferred",
       description:
         "Read posts from the shared swarm board (channel-scoped) and advance your read cursor so unread counts stay accurate.",
       promptSnippet: "Read recent or unread posts from the shared swarm board and advance your read cursor.",
@@ -977,6 +996,7 @@ export function createT3SwarmExtension({
     pi.registerTool({
       name: "swarm_wait",
       label: "Swarm Wait",
+      exposure: "deferred",
       description:
         "Park as `waiting` at 0 tokens until a matching board post arrives. Returns immediately if unread matching posts already exist after `since`; otherwise marks you `waiting` so you can end your turn cleanly and be woken automatically by T3 Code.",
       promptSnippet:
@@ -1087,6 +1107,7 @@ export function createT3SwarmExtension({
       if (state && state.status === "running" && member?.role === "coordinator") {
         ensureMonitorRunning();
       }
+      syncBoardTools(inSwarm(state, member));
       syncStatusBar(ctx);
     });
 
@@ -1104,6 +1125,8 @@ export function createT3SwarmExtension({
 
     pi.on("before_agent_start", async (event, ctx) => {
       const { swarmId, state, member } = resolveContext(ctx);
+      // A fresh worker's first turn can start before `add` records its thread id.
+      syncBoardTools(inSwarm(state, member) || MEMBER_OPENING_RE.test(event?.prompt ?? ""));
       let sectionText = "";
       if (state && state.status === "running" && member) {
         if (member.role === "coordinator") {
